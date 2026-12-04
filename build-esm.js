@@ -17,7 +17,14 @@ const files = fs.readdirSync(esmDir).filter(f => f.endsWith('.js'));
 for (const file of files) {
   const src = path.join(esmDir, file);
   const dest = path.join(distDir, file.replace(/\.js$/, '.mjs'));
-  fs.copyFileSync(src, dest);
+  // Node ESM requires explicit extensions: rewrite relative import
+  // specifiers ('./X') to the renamed '.mjs' files as we copy.
+  let code = fs.readFileSync(src, 'utf8');
+  code = code.replace(/(from\s+['"])(\.\.?\/[^'"]+?)(['"])/g, (m, pre, spec, post) => {
+    if (/\.(m?js|json)$/.test(spec)) return m;
+    return pre + spec + '.mjs' + post;
+  });
+  fs.writeFileSync(dest, code);
   console.log(`  ${file} → ${path.basename(dest)}`);
 }
 

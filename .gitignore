@@ -1,4 +1,22 @@
+# Node
 node_modules/
+
+# Build
 dist/
-.env
+dist-esm/
+*.tsbuildinfo
 *.ps1
+
+# IDE
+.idea/
+.vs/
+*.swp
+*.swo
+
+# Environment
+.env
+.env.local
+
+# OS
+.DS_Store
+Thumbs.db

@@ -57,4 +57,23 @@ export interface VoiceEventListener {
 
   /** Connection state changed */
   onStateChanged?(newState: VoiceClientState): void;
+
+  // ── Protocol v2 events (same names as the native SDKs) ────────────
+
+  /**
+   * v2 did not come up as configured and the client took an honest fallback
+   * path — e.g. "opus unavailable in this browser, using pcm16" (v2 framing
+   * kept) or "relay did not answer protocol v2, using legacy framing".
+   * Never dropped silently.
+   */
+  onTransportDegraded?(reason: string): void;
+
+  /** The room's authoritative codec changed ('opus' | 'pcm16'). */
+  onCodecChanged?(codec: string): void;
+
+  /** A ping/pong round trip was measured, in microseconds. */
+  onLatencyMeasured?(latencyMicros: number): void;
+
+  /** A remote peer published a new position in the spatial field. */
+  onPeerMoved?(peerId: string, x: number, y: number, z: number): void;
 }

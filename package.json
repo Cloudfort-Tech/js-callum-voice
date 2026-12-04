@@ -1,6 +1,6 @@
 {
-  "name": "callum-voice-web",
-  "version": "0.0.1",
+  "name": "@cloudfort/callum-voice",
+  "version": "0.0.5",
   "description": "Real-time voice chat SDK for web browsers — AudioWorklet-based mic capture and peer playback mixing",
   "main": "dist/index.js",
   "module": "dist/index.mjs",
@@ -18,7 +18,7 @@
   ],
   "scripts": {
     "build": "tsc && tsc -p tsconfig.esm.json && node build-esm.js",
-    "clean": "rm -rf dist",
+    "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
     "prepublishOnly": "npm run clean && npm run build"
   },
   "keywords": [
@@ -37,7 +37,7 @@
   "homepage": "https://cloudfort.ir",
   "repository": {
     "type": "git",
-    "url": "https://github.com/cloudfort/callum-voice-web.git"
+    "url": "https://github.com/Cloudfort-Tech/js-callum-voice.git"
   },
   "devDependencies": {
     "typescript": "^5.0.0"

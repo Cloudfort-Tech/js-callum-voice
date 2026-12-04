@@ -3,6 +3,38 @@
 import { VoiceClientState } from './VoiceClientState';
 import { VoiceConfig } from './VoiceConfig';
 import { VoiceEventListener } from './VoiceEventListener';
+import { VoiceStats } from './VoiceStats';
+import {
+  CallumCodec,
+  CODEC_OPUS,
+  CODEC_PCM16,
+  TYPE_ACK,
+  TYPE_AUDIO,
+  TYPE_BYE,
+  TYPE_ERROR,
+  TYPE_PING,
+  TYPE_PONG,
+  TYPE_SPATIAL,
+  encode as encodeFrame,
+  encodeAudio,
+  encodeHandshake,
+  encodeRTT,
+  encodeSpatial,
+  nowNs,
+  readAudioSeq,
+  readRtt,
+  tryDecode,
+  utf8Decode,
+  V2Packet,
+} from './CallumProtocol';
+import { NoiseGate } from './NoiseGate';
+import { SpatialField } from './SpatialField';
+import {
+  OpusReader,
+  OpusWriter,
+  opusDecodeSupported,
+  opusEncodeSupported,
+} from './OpusWebCodecs';
 import {
   CAPTURE_PROCESSOR_SOURCE,
   PLAYBACK_PROCESSOR_SOURCE,
@@ -37,12 +69,20 @@ function createPeerState(peerId: string): PeerState {
 /**
  * Browser voice-chat client using Web Audio API and AudioWorklet.
  *
- * Connects to the Go voice service over WebSocket, captures microphone audio
- * via AudioWorklet, and plays back remote peer audio with proper device routing.
+ * Connects to the Callum service over WebSocket, captures microphone audio
+ * via AudioWorklet (with the v2 noise gate running on the render thread), and
+ * plays back remote peer audio with spatial mixing and proper device routing.
+ *
+ * When `useProtocolV2` is set (default) the client negotiates protocol v2:
+ * byte-identical v2 framing to the Go relay and the native SDKs, carried in
+ * WebSocket binary messages because a browser cannot open a raw UDP socket.
+ * Opus runs through WebCodecs where the browser supports it; otherwise the
+ * channel honestly degrades to PCM inside v2 framing (`onTransportDegraded`).
+ * When the relay predates v2 the legacy v1 framing keeps working.
  *
  * @example
  * ```ts
- * import { VoiceClient, createVoiceConfig } from 'callum-voice-web';
+ * import { VoiceClient, createVoiceConfig } from '@cloudfort/callum-voice-web';
  *
  * const client = new VoiceClient(createVoiceConfig({
  *   server: 'callem.cloudfort.ir',
@@ -53,11 +93,13 @@ function createPeerState(peerId: string): PeerState {
  * client.setListener({
  *   onConnected: () => console.log('Connected!'),
  *   onPeerSpeaking: (id) => console.log(`${id} is speaking`),
+ *   onLatencyMeasured: (us) => console.log(`measured RTT ${us} µs`),
  * });
  *
  * await client.connect();
  * await client.joinRoom('game_room_1');
  * await client.enableMic();
+ * client.setPeerPosition(10, 0, 3, 1); // publish where we sit, for 3D panning
  * ```
  */
 export class VoiceClient {
@@ -90,9 +132,58 @@ export class VoiceClient {
   private speakingTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
+  // ── Protocol v2 state ──────────────────────────────────────────────
+
+  /** True while v2 framing carries this session (negotiated, not degraded to v1). */
+  private v2Active = false;
+  /** The room's authoritative codec from the relay ack. */
+  private roomCodec: CallumCodec = CODEC_OPUS;
+  /** What we actually transmit: room codec when WebCodecs honours it, else pcm16. */
+  private txCodec: CallumCodec = CODEC_PCM16;
+  private v2Token: string | null = null;
+  private v2HandshakeSent = false;
+  private v2Negotiating = false;
+  private degradedReason: string | null = null;
+  /** Set when the browser cannot build an Opus decoder for an opus-pinned room. */
+  private inboundOpusBroken = false;
+
+  private opusWriter: OpusWriter | null = null;
+  private opusReaders: Map<string, OpusReader> = new Map();
+  private seq = 0;
+  private sendChain: Promise<void> = Promise.resolve();
+
+  /** Main-thread mirror of the worklet gate (level readout + direct feeds). */
+  private gate: NoiseGate;
+  private field: SpatialField;
+  private workletGateOpen = true;
+  private workletGateLevel = 0;
+  private peerPositions: Map<string, { x: number; y: number; z: number }> = new Map();
+  private ownGain = 1;
+
+  // Measured numbers backing getStats(); a zero means "not measured yet".
+  private rttMicros = 0;
+  private lastPingTsNs = 0;
+  private audioFramesReceived = 0;
+  private latencyTimer: ReturnType<typeof setInterval> | null = null;
+  private v2FallbackTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // Audio-track processing actually attached by the device (asked-for ≠ applied)
+  private echoApplied = false;
+  private noiseApplied = false;
+  private agcApplied = false;
+
   constructor(config: VoiceConfig) {
     this.config = config;
     this.serverSampleRate = config.sampleRate;
+    this.gate = new NoiseGate({
+      enabled: config.enableNoiseGate,
+      threshold: config.noiseGateThreshold,
+      hangoverMs: config.noiseGateHangoverMs,
+    });
+    this.field = new SpatialField({
+      minDistance: config.spatialMinDistance,
+      maxDistance: config.spatialMaxDistance,
+    });
   }
 
   // ── Public Properties ────────────────────────────────────────────
@@ -135,6 +226,77 @@ export class VoiceClient {
     return this.audioContext;
   }
 
+  /** Whether protocol v2 framing carries this session. */
+  get usingProtocolV2(): boolean {
+    return this.v2Active;
+  }
+
+  /** Room-negotiated codec as actually running: 'opus' | 'pcm16'. */
+  get codec(): CallumCodec {
+    return this.txCodec;
+  }
+
+  /** Measured ping/pong round trip in microseconds; 0 until the first sample. */
+  getLatencyMicros(): number {
+    return this.rttMicros;
+  }
+
+  /** Frames missing from peer sequence numbers (counted; never concealed — see README). */
+  get packetsLost(): number {
+    let lost = 0;
+    for (const reader of this.opusReaders.values()) lost += reader.lost;
+    return lost;
+  }
+
+  /**
+   * True only when in-band FEC is verifiably present. WebCodecs does not
+   * expose the libopus FEC state, so in a browser this is honestly false
+   * even when `enableOpusFec` was requested.
+   */
+  usingInbandFec(): boolean {
+    return false;
+  }
+
+  /** Microphone RMS level (0-1) from the noise gate. */
+  get microphoneLevel(): number {
+    return this.workletGateLevel || this.gate.level;
+  }
+
+  /** A snapshot of everything this client measured; the native SDKs' VoiceStats shape. */
+  getStats(): VoiceStats {
+    let framesDropped = 0;
+    let framesEncoded = 0;
+    let bytesTransmitted = 0;
+    if (this.opusWriter) {
+      framesDropped = this.opusWriter.dropped;
+      framesEncoded = this.opusWriter.encoded;
+      bytesTransmitted = this.opusWriter.bytesProduced;
+    }
+    return {
+      state: this._state,
+      room: this.currentRoom,
+      peers: this.peers.size,
+      micEnabled: this.micEnabled,
+      // A browser has no raw UDP socket; v2 rides the control WebSocket.
+      transport: 'websocket',
+      codec: this.txCodec,
+      protocolV2: this.v2Active,
+      latencyMicros: this.rttMicros,
+      microphoneLevel: this.microphoneLevel,
+      gateOpen: this.workletGateOpen,
+      degradedReason: this.degradedReason,
+      audioFramesReceived: this.audioFramesReceived,
+      packetsLost: this.packetsLost,
+      framesEncoded,
+      framesDropped,
+      bytesTransmitted,
+      inbandFec: this.usingInbandFec(),
+      echoCancellationApplied: this.echoApplied,
+      noiseSuppressionApplied: this.noiseApplied,
+      autoGainControlApplied: this.agcApplied,
+    };
+  }
+
   // ── Listener ─────────────────────────────────────────────────────
 
   /** Set the event listener */
@@ -151,11 +313,15 @@ export class VoiceClient {
     this.setState(VoiceClientState.Connecting);
 
     const scheme = this.resolveScheme();
-    const url =
+    let url =
       `${scheme}://${this.config.server}/ws` +
       `?room=__lobby__` +
       `&peer=${encodeURIComponent(this.config.peerId)}` +
       `&api_key=${encodeURIComponent(this.config.apiKey)}`;
+    if (this.config.useProtocolV2) {
+      // The relay pins the room codec from the URL so every peer interops.
+      url += `&proto=2&codec=${this.desiredCodec()}&frame_ms=${this.config.opusFrameMilliseconds}&spatial=${this.config.enableSpatialAudio ? 1 : 0}`;
+    }
 
     return new Promise<void>((resolve, reject) => {
       try {
@@ -168,7 +334,9 @@ export class VoiceClient {
         };
 
         this.ws.onmessage = (event: MessageEvent) => {
-          if (event.data instanceof ArrayBuffer) {
+          if (typeof event.data === 'string') {
+            this.handleControlText(event.data);
+          } else if (event.data instanceof ArrayBuffer) {
             this.handleBinaryMessage(new Uint8Array(event.data));
           }
         };
@@ -220,6 +388,8 @@ export class VoiceClient {
       this.audioContext = new AudioContext();
     }
     this.serverSampleRate = this.audioContext.sampleRate;
+    this.field.minDistance = this.config.spatialMinDistance;
+    this.field.maxDistance = this.config.spatialMaxDistance;
 
     // Setup playback worklet
     await this.setupPlaybackChain();
@@ -231,11 +401,33 @@ export class VoiceClient {
         room: roomId,
         peer: this.config.peerId,
         sampleRate: this.serverSampleRate,
+        ...(this.config.useProtocolV2
+          ? {
+              proto: 2,
+              codec: this.desiredCodec(),
+              frame_ms: this.config.opusFrameMilliseconds,
+              spatial: this.config.enableSpatialAudio,
+            }
+          : {}),
       }),
     );
 
     this.currentRoom = roomId;
     this.setState(VoiceClientState.InRoom);
+
+    if (this.config.useProtocolV2) {
+      // Declares v2 intent after the socket opens; the hello_ack answers with
+      // the room's authoritative codec. armV2Fallback ends the negotiation if
+      // the relay predates v2, dropping the session to legacy framing.
+      this.v2Negotiating = true;
+      this.v2HandshakeSent = false;
+      this.sendText(this.helloJson());
+      this.armV2Fallback();
+      this.startLatencyProbe();
+      // WebCodecs support is async; probe once so the first talkspurt is not
+      // delayed while the writer is configured.
+      void this.applyCodec();
+    }
 
     // Start speaking detection
     this.startSpeakingDetection();
@@ -247,12 +439,29 @@ export class VoiceClient {
   async leaveRoom(): Promise<void> {
     if (this.currentRoom === null) return;
 
+    if (this.v2Active && this.ws?.readyState === WebSocket.OPEN) {
+      // v2 goodbye, byte-identical to the native SDKs.
+      try {
+        this.sendBinary(encodeFrame(TYPE_BYE, this.currentRoom, this.config.peerId, new Uint8Array(0)));
+      } catch {
+        // ignore
+      }
+    }
+
     this.stopMic();
     this.stopSpeakingDetection();
+    this.stopLatencyProbe();
+    this.clearV2Fallback();
+    this.v2Negotiating = false;
+    this.v2Active = false;
+    this.v2HandshakeSent = false;
 
     // Notify peers leaving
     const peerIds = Array.from(this.peers.keys());
     this.peers.clear();
+    this.closeReaders();
+    this.inboundOpusBroken = false;
+    this.peerPositions.clear();
     for (const peerId of peerIds) {
       this.listener?.onPeerLeft?.(peerId);
     }
@@ -309,6 +518,12 @@ export class VoiceClient {
         },
       });
 
+      // Report what the device really attached, not what we asked for.
+      const settings = stream.getAudioTracks()[0]?.getSettings() ?? {};
+      this.echoApplied = settings.echoCancellation === true;
+      this.noiseApplied = settings.noiseSuppression === true;
+      this.agcApplied = settings.autoGainControl === true;
+
       this.micStream = stream;
       const source = this.audioContext!.createMediaStreamSource(stream);
 
@@ -320,10 +535,18 @@ export class VoiceClient {
 
       this.captureNode = new AudioWorkletNode(this.audioContext!, 'callum-capture-processor');
       this.captureNode.port.onmessage = (e: MessageEvent) => {
-        if (!this.micEnabled || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-        const pcm = this.floatToPcm16(e.data as Float32Array);
-        this.ws.send(pcm);
+        this.handleCaptureMessage(e.data);
       };
+      // v2 assembles frames and runs the noise gate on the render thread.
+      this.captureNode.port.postMessage({
+        type: 'config',
+        frameSamples: this.v2Active ? this.samplesPerFrame() : 0,
+        gate: {
+          enabled: this.config.enableNoiseGate,
+          threshold: this.config.noiseGateThreshold,
+          hangoverMs: this.config.noiseGateHangoverMs,
+        },
+      });
 
       source.connect(this.captureNode);
       // Silent gain to keep audio graph alive
@@ -355,6 +578,45 @@ export class VoiceClient {
     }
     await this.enableMic();
     return true;
+  }
+
+  /**
+   * Feed a capture frame from outside the worklet chain (tests, custom
+   * capture paths). The frame is gated and transmitted under v2 framing, or
+   * sent as legacy PCM when v2 is not running.
+   */
+  pushCaptureFrame(samples: Float32Array): void {
+    if (this.v2Active) {
+      if (!this.gate.shouldTransmit(samples)) return;
+      void this.emitV2Frame(samples);
+    } else {
+      if (this.ws?.readyState === WebSocket.OPEN) this.sendBinary(this.floatToPcm16(samples));
+    }
+  }
+
+  // ── Spatial ──────────────────────────────────────────────────────
+
+  /**
+   * Set *this* peer's world position, publish it to the room in v2 spatial
+   * frames, so remote peers can place our voice in their field. The web name
+   * of the native `publishPosition(x, y, z, gain)`.
+   */
+  setPeerPosition(x: number, y: number, z: number, gain: number = 1): void {
+    this.field.set(x, y, z);
+    this.ownGain = gain;
+    if (!this.v2Active || !this.currentRoom) return;
+    this.sendBinary(encodeSpatial(this.currentRoom, this.config.peerId, x, y, z, gain));
+  }
+
+  /** Alias matching the native SDKs' `publishPosition`. */
+  publishPosition(x: number, y: number, z: number, gain: number = 1): void {
+    this.setPeerPosition(x, y, z, gain);
+  }
+
+  /** Which way the listener faces, in radians; pans the spatial field with them. */
+  setListenerYaw(radians: number): void {
+    this.field.setYaw(radians);
+    for (const peerId of this.peerPositions.keys()) this.applyPeerGains(peerId);
   }
 
   // ── Speaking Detection ───────────────────────────────────────────
@@ -415,10 +677,378 @@ export class VoiceClient {
     }
   }
 
+  // ── Private: v2 control channel ──────────────────────────────────
+
+  private desiredCodec(): CallumCodec {
+    return this.config.useOpus ? CODEC_OPUS : CODEC_PCM16;
+  }
+
+  private helloJson(): string {
+    return JSON.stringify({
+      type: 'hello',
+      proto: 2,
+      codec: this.desiredCodec(),
+      frame_ms: this.config.opusFrameMilliseconds,
+      spatial: this.config.enableSpatialAudio,
+      bitrate_bps: this.config.opusBitrate,
+      client_ts_ns: nowNs(),
+    });
+  }
+
+  /** Handles text control messages; v2 ones return true so v1 code ignores them. */
+  private handleControlText(json: string): boolean {
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(json);
+    } catch {
+      return false;
+    }
+    if (!msg || typeof msg !== 'object') return false;
+
+    switch (msg.type) {
+      case 'udp_token': {
+        // A browser cannot bind a UDP socket, but this message still carries
+        // the room's pinned codec and the token the v2 handshake authenticates
+        // with, so consume it for both.
+        if (typeof msg.token === 'string') this.v2Token = msg.token;
+        this.applyRoomCodec(typeof msg.room_codec === 'string' ? msg.room_codec : undefined);
+        return true;
+      }
+      case 'hello_ack':
+      case 'join_ack': {
+        this.clearV2Fallback();
+        this.applyRoomCodec(typeof msg.codec === 'string' ? msg.codec : undefined);
+        if (Array.isArray(msg.peers)) {
+          for (const peerId of msg.peers) {
+            if (typeof peerId === 'string' && peerId !== this.config.peerId) {
+              this.ensurePeer(peerId);
+            }
+          }
+        }
+        return true;
+      }
+      case 'pong': {
+        // RTT = now − our own stamp; the relay echoes ts_ns back unchanged.
+        const sentNs =
+          typeof msg.ts_ns === 'number' && msg.ts_ns > 0 ? msg.ts_ns : this.lastPingTsNs;
+        if (sentNs) {
+          this.applyRtt(Math.max(0, Math.round((nowNs() - sentNs) / 1000)));
+        }
+        return true;
+      }
+      case 'error': {
+        this.handleDegraded(typeof msg.error === 'string' ? msg.error : 'server rejected v2');
+        return true;
+      }
+      default:
+        return false;
+    }
+  }
+
+  /**
+   * The ack's codec is authoritative for the room: every peer must transmit a
+   * payload the others can decode. If this browser cannot honour Opus we keep
+   * v2 framing and fall back to pcm16 with a `degraded` event — never silent.
+   */
+  private applyRoomCodec(codec?: string): void {
+    if (!this.config.useProtocolV2) return;
+    const next: CallumCodec = codec === CODEC_OPUS ? CODEC_OPUS : CODEC_PCM16;
+    this.roomCodec = next;
+    const wasActive = this.v2Active;
+    this.v2Active = true;
+    this.v2Negotiating = false;
+    if (!wasActive) this.syncCaptureConfig();
+    void this.applyCodec();
+    this.maybeSendHandshake();
+  }
+
+  /**
+   * When v2 activates mid-session (e.g. the mic was enabled before the ack
+   * arrived) the capture worklet must switch from raw chunks to the negotiated
+   * frame size with the noise gate engaged.
+   */
+  private syncCaptureConfig(): void {
+    if (!this.captureNode) return;
+    this.captureNode.port.postMessage({
+      type: 'config',
+      frameSamples: this.v2Active ? this.samplesPerFrame() : 0,
+      gate: {
+        enabled: this.config.enableNoiseGate,
+        threshold: this.config.noiseGateThreshold,
+        hangoverMs: this.config.noiseGateHangoverMs,
+      },
+    });
+  }
+
+  private async applyCodec(): Promise<void> {
+    const wantOpus = this.config.useOpus && this.roomCodec === CODEC_OPUS;
+    if (!wantOpus) {
+      if (this.opusWriter) {
+        this.opusWriter.close();
+        this.opusWriter = null;
+      }
+      this.txCodec = CODEC_PCM16;
+      this.listener?.onCodecChanged?.(CODEC_PCM16);
+      return;
+    }
+    if (this.opusWriter) return;
+
+    const canEncode = await opusEncodeSupported(
+      this.serverSampleRate,
+      1,
+      this.config.opusBitrate,
+    );
+    const canDecode = await opusDecodeSupported(this.serverSampleRate, 1);
+    if (!canEncode || !canDecode) {
+      // Honest degradation: keep v2 framing, lose the compression.
+      this.handleDegraded('opus unavailable in this browser, using pcm16');
+      return;
+    }
+    this.opusWriter = new OpusWriter({
+      sampleRate: this.serverSampleRate,
+      frameMilliseconds: this.config.opusFrameMilliseconds,
+      bitrate: this.config.opusBitrate,
+      complexity: this.config.opusComplexity,
+    });
+    this.txCodec = CODEC_OPUS;
+    this.listener?.onCodecChanged?.(CODEC_OPUS);
+  }
+
+  /**
+   * The binary v2 handshake the native SDKs send on their data plane, with
+   * the token issued on the control channel. The relay relays v2 frames
+   * verbatim between peers, so this is the browser's declaration in
+   * byte-identical framing.
+   */
+  private maybeSendHandshake(): void {
+    if (this.v2HandshakeSent || !this.v2Active || !this.currentRoom) return;
+    this.v2HandshakeSent = true;
+    this.sendBinary(
+      encodeHandshake({
+        token: this.v2Token ?? '',
+        room: this.currentRoom,
+        peer: this.config.peerId,
+        proto: 2,
+        codec: this.txCodec,
+        frame_ms: this.config.opusFrameMilliseconds,
+        spatial: this.config.enableSpatialAudio,
+        bitrate_bps: this.config.opusBitrate,
+        client_ts_ns: nowNs(),
+      }),
+    );
+  }
+
+  /** Losing v2 must never drop the call. */
+  private handleDegraded(reason: string): void {
+    this.degradedReason = reason || 'v2 unavailable';
+    if (/^opus unavailable/.test(this.degradedReason)) {
+      // Keep v2 framing, lose the compression: PCM-in-v2, never silent.
+      if (this.opusWriter) {
+        this.opusWriter.close();
+        this.opusWriter = null;
+      }
+      this.txCodec = CODEC_PCM16;
+      this.listener?.onCodecChanged?.(CODEC_PCM16);
+    } else if (/relay did not answer/.test(this.degradedReason)) {
+      // The server predates v2: end the negotiation, run legacy framing.
+      this.v2Active = false;
+      this.v2Negotiating = false;
+      this.txCodec = CODEC_PCM16;
+    }
+    this.listener?.onTransportDegraded?.(this.degradedReason);
+  }
+
+  /** A relay that predates v2 answers nothing; say so once, out of band. */
+  private armV2Fallback(): void {
+    this.clearV2Fallback();
+    this.v2FallbackTimer = setTimeout(() => {
+      this.v2FallbackTimer = null;
+      if (this.v2Active || !this.v2Negotiating) return;
+      this.handleDegraded('relay did not answer protocol v2, using legacy framing');
+    }, this.config.v2HandshakeTimeoutMs);
+  }
+
+  private clearV2Fallback(): void {
+    if (this.v2FallbackTimer !== null) {
+      clearTimeout(this.v2FallbackTimer);
+      this.v2FallbackTimer = null;
+    }
+  }
+
+  // ── Private: RTT ─────────────────────────────────────────────────
+
+  /**
+   * Ping on a fixed interval while in a room: the round trip it measures is
+   * what getLatencyMicros() reports. On the WebSocket carrier the probe is a
+   * v2 control message (the relay answers binary ping frames only on its UDP
+   * data plane, which a browser cannot open); inbound binary pongs are
+   * honoured too, so the measurement code is shared.
+   */
+  private startLatencyProbe(): void {
+    this.stopLatencyProbe();
+    this.latencyTimer = setInterval(() => {
+      if (!this.v2Active || this._state !== VoiceClientState.InRoom) return;
+      this.measureLatency();
+    }, this.config.latencyProbeIntervalMs);
+  }
+
+  private stopLatencyProbe(): void {
+    if (this.latencyTimer !== null) {
+      clearInterval(this.latencyTimer);
+      this.latencyTimer = null;
+    }
+  }
+
+  private measureLatency(): void {
+    this.lastPingTsNs = nowNs();
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(
+        JSON.stringify({ type: 'ping', ts_ns: this.lastPingTsNs, client_ts_ns: this.lastPingTsNs }),
+      );
+    }
+  }
+
+  private applyRtt(micros: number): void {
+    this.rttMicros = micros;
+    this.listener?.onLatencyMeasured?.(micros);
+    this.reportStats();
+  }
+
+  /** Tell the relay what we measured so the dashboard shows client-side numbers. */
+  private reportStats(): void {
+    let received = 0;
+    for (const reader of this.opusReaders.values()) received += reader.received;
+    this.sendText(
+      JSON.stringify({
+        type: 'stats',
+        rtt_us: this.rttMicros,
+        transport: 'websocket',
+        codec: this.txCodec,
+        packets_received: received,
+        packets_lost: this.packetsLost,
+        frames_dropped: this.opusWriter ? this.opusWriter.dropped : 0,
+        gate_open: this.workletGateOpen,
+      }),
+    );
+  }
+
   // ── Private: Binary Packet Parsing ───────────────────────────────
-  // Format: [1B RoomLen][RoomID][1B PeerLen][PeerID][PCM Audio Data]
+  // v2: [0xCF][0x02][type][1B RoomLen][Room][1B PeerLen][Peer][payload]
+  // v1: [1B RoomLen][RoomID][1B PeerLen][PeerID][PCM Audio Data]
 
   private handleBinaryMessage(data: Uint8Array): void {
+    const pkt = tryDecode(data);
+    if (pkt) {
+      this.handleV2Packet(pkt);
+      return;
+    }
+    // Legacy v1 frames only when v2 is not carrying the session.
+    if (!this.v2Active) this.handleLegacyBinary(data);
+  }
+
+  private handleV2Packet(pkt: V2Packet): void {
+    if (pkt.peer === this.config.peerId) return; // ignore own echo
+    switch (pkt.type) {
+      case TYPE_AUDIO: {
+        const audio = readAudioSeq(pkt.payload);
+        if (!audio) return;
+        this.handleV2AudioFrame(pkt.peer, audio.seq, audio.frame);
+        return;
+      }
+      case TYPE_SPATIAL:
+        this.handleV2Spatial(pkt.peer, pkt.payload);
+        return;
+      case TYPE_PONG: {
+        // Byte-identical to the native UDP pong: [int64 clientTsNs][int64 serverTsNs]
+        const rtt = readRtt(pkt.payload);
+        if (rtt) {
+          this.applyRtt(Math.max(0, Math.round((nowNs() - Number(rtt.clientTsNs)) / 1000)));
+        }
+        return;
+      }
+      case TYPE_PING: {
+        // Answer a relay/server ping in the same framing the native SDKs use:
+        // echo the client stamp, stamp the server field with our clock.
+        const rtt = readRtt(pkt.payload);
+        if (rtt && this.currentRoom) {
+          this.sendBinary(
+            encodeFrame(
+              TYPE_PONG,
+              this.currentRoom,
+              this.config.peerId,
+              encodeRTT(rtt.clientTsNs, BigInt(nowNs())),
+            ),
+          );
+        }
+        return;
+      }
+      case TYPE_ACK:
+        try {
+          const ack = JSON.parse(utf8Decode(pkt.payload)) as { codec?: string };
+          if (ack && ack.codec) this.applyRoomCodec(ack.codec);
+        } catch {
+          // malformed ack: ignore, the text path still governs
+        }
+        return;
+      case TYPE_ERROR:
+        this.handleDegraded(utf8Decode(pkt.payload) || 'relay error');
+        return;
+      case TYPE_BYE:
+        // A peer left: drop its decoder and position, announce the exit.
+        this.forgetPeer(pkt.peer);
+        if (this.peers.delete(pkt.peer)) this.listener?.onPeerLeft?.(pkt.peer);
+        return;
+      default:
+        // handshake from a peer: consumed, nothing to do client-side
+        return;
+    }
+  }
+
+  private handleV2AudioFrame(peerId: string, seq: number, frame: Uint8Array): void {
+    if (frame.byteLength === 0) return;
+    this.ensurePeer(peerId);
+
+    // The room ack is authoritative: opus-pinned rooms decode every peer
+    // stream through a per-peer sequence-tracking reader. Gaps are counted as
+    // lost — WebCodecs exposes no PLC/FEC — and a decoder that cannot be
+    // built degrades the session once, loudly, to PCM-in-v2 handling.
+    if (this.roomCodec === CODEC_OPUS && !this.inboundOpusBroken) {
+      let reader = this.opusReaders.get(peerId);
+      if (!reader) {
+        try {
+          reader = new OpusReader({ sampleRate: this.serverSampleRate }, (pcm) =>
+            this.handlePeerAudio(peerId, pcm),
+          );
+          this.opusReaders.set(peerId, reader);
+        } catch {
+          this.inboundOpusBroken = true;
+          this.handleDegraded('opus unavailable in this browser, using pcm16');
+        }
+      }
+      if (reader) {
+        reader.push(seq, frame);
+        return;
+      }
+    }
+
+    // PCM: int16 little-endian mono, exactly what the Go relay forwards.
+    this.handlePeerAudio(peerId, this.pcm16ToFloat(frame));
+  }
+
+  private handleV2Spatial(peerId: string, payload: Uint8Array): void {
+    if (payload.byteLength === 0 || payload.byteLength > 4096) return;
+    let pos: { x?: number; y?: number; z?: number };
+    try {
+      pos = JSON.parse(utf8Decode(payload));
+    } catch {
+      return;
+    }
+    if (!pos) return;
+    this.handlePeerPosition(peerId, Number(pos.x) || 0, Number(pos.y) || 0, Number(pos.z) || 0);
+  }
+
+  /** Legacy v1: [1B RoomLen][RoomID][1B PeerLen][PeerID][PCM Audio Data] */
+  private handleLegacyBinary(data: Uint8Array): void {
     if (data.length < 4) return;
 
     const roomLen = data[0];
@@ -448,6 +1078,7 @@ export class VoiceClient {
       this.peers.set(peerId, peer);
       this.listener?.onPeerJoined?.(peerId);
     }
+    this.audioFramesReceived++;
 
     // Resample if needed
     let resampled = samples;
@@ -468,6 +1099,97 @@ export class VoiceClient {
     }
   }
 
+  private ensurePeer(peerId: string): PeerState {
+    let peer = this.peers.get(peerId);
+    if (!peer) {
+      peer = createPeerState(peerId);
+      this.peers.set(peerId, peer);
+      this.listener?.onPeerJoined?.(peerId);
+    }
+    return peer;
+  }
+
+  /** A remote peer moved: recompute where it sits in the stereo image. */
+  private handlePeerPosition(peerId: string, x: number, y: number, z: number): void {
+    this.peerPositions.set(peerId, { x, y, z });
+    this.applyPeerGains(peerId);
+    this.listener?.onPeerMoved?.(peerId, x, y, z);
+  }
+
+  /** Push per-peer L/R gains to the worklet (which slews between them). */
+  private applyPeerGains(peerId: string): void {
+    if (!this.config.enableSpatialAudio || !this.playbackNode) return;
+    const pos = this.peerPositions.get(peerId);
+    if (!pos) return;
+    const gains = this.field.gainsFor(pos.x, pos.y, pos.z, this.ownGain);
+    this.playbackNode.port.postMessage({ type: 'gain', peerId, left: gains.left, right: gains.right });
+  }
+
+  // ── Private: Capture Path ────────────────────────────────────────
+
+  private samplesPerFrame(): number {
+    return Math.max(
+      1,
+      Math.round((this.serverSampleRate * this.config.opusFrameMilliseconds) / 1000),
+    );
+  }
+
+  private handleCaptureMessage(data: {
+    type?: string;
+    samples?: Float32Array;
+    rms?: number;
+    open?: boolean;
+  }): void {
+    if (!this.micEnabled || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const samples = data.samples;
+    if (!samples || samples.length === 0) return;
+
+    if (data.type === 'frame') {
+      // Gate runs on the render thread; we mirror its numbers for stats/UI.
+      this.workletGateLevel = data.rms ?? 0;
+      this.workletGateOpen = data.open !== false;
+      if (!this.v2Active) {
+        // Legacy room: v1 has no framing to carry a gate decision.
+        this.sendBinary(this.floatToPcm16(samples));
+        return;
+      }
+      if (data.open === false) return; // silence costs nothing
+      void this.emitV2Frame(samples);
+    } else if (samples.length > 0) {
+      // Raw worklet chunks (pre-negotiation or v1): keep the v1 path exact.
+      if (!this.v2Active) this.sendBinary(this.floatToPcm16(samples));
+    }
+  }
+
+  /** Encode (or PCM-ify) one gated frame and hand it to the send chain. */
+  private emitV2Frame(frame: Float32Array): Promise<void> {
+    // One write at a time: the socket must not interleave frames of the same
+    // capture, and the encoder resolves asynchronously.
+    this.sendChain = this.sendChain
+      .then(async () => {
+        if (!this.v2Active || !this.currentRoom) return;
+        const seq = ++this.seq;
+        let packet: Uint8Array;
+        if (this.opusWriter) {
+          const encoded = await this.opusWriter.write(frame);
+          if (!encoded) return; // dropped by the realtime guard
+          packet = encoded;
+        } else {
+          packet = new Uint8Array(frame.length * 2);
+          const view = new DataView(packet.buffer);
+          for (let i = 0; i < frame.length; i++) {
+            const s = Math.max(-1, Math.min(1, frame[i]));
+            view.setInt16(i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+          }
+          this.gate.level = NoiseGate.rms(frame);
+          if (!this.workletGateLevel) this.workletGateLevel = this.gate.level;
+        }
+        this.sendBinary(encodeAudio(this.currentRoom, this.config.peerId, seq, packet));
+      })
+      .catch((err: Error) => this.handleDegraded(`send failed: ${err.message}`));
+    return this.sendChain;
+  }
+
   // ── Private: Audio Chain Setup ───────────────────────────────────
 
   private async setupPlaybackChain(): Promise<void> {
@@ -480,10 +1202,10 @@ export class VoiceClient {
 
     try {
       await this.audioContext!.audioWorklet.addModule(this.playbackBlobUrl);
-      this.playbackNode = new AudioWorkletNode(
-        this.audioContext!,
-        'callum-playback-processor',
-      );
+      this.playbackNode = new AudioWorkletNode(this.audioContext!, 'callum-playback-processor', {
+        // Stereo output so per-peer spatial gains survive to the device.
+        outputChannelCount: [2],
+      });
       this.playbackNode.connect(this.audioContext!.destination);
     } catch (e) {
       this.raiseError(
@@ -621,11 +1343,34 @@ export class VoiceClient {
     }
   }
 
+  private sendBinary(data: Uint8Array | ArrayBuffer): void {
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(data);
+    }
+  }
+
   // ── Private: Cleanup ─────────────────────────────────────────────
 
   private cleanup(): void {
     this.stopMic();
     this.stopSpeakingDetection();
+    this.stopLatencyProbe();
+    this.clearV2Fallback();
+
+    if (this.opusWriter) {
+      this.opusWriter.close();
+      this.opusWriter = null;
+    }
+    this.closeReaders();
+    this.peerPositions.clear();
+    this.v2Active = false;
+    this.v2Negotiating = false;
+    this.v2HandshakeSent = false;
+    this.v2Token = null;
+    this.inboundOpusBroken = false;
+    this.rttMicros = 0;
+    this.seq = 0;
+    this.txCodec = CODEC_PCM16;
 
     // Clear playback worklet
     if (this.playbackNode) {
@@ -672,6 +1417,20 @@ export class VoiceClient {
     }
 
     this.currentRoom = null;
+  }
+
+  private closeReaders(): void {
+    for (const reader of this.opusReaders.values()) reader.close();
+    this.opusReaders.clear();
+  }
+
+  private forgetPeer(peerId: string): void {
+    const reader = this.opusReaders.get(peerId);
+    if (reader) {
+      reader.close();
+      this.opusReaders.delete(peerId);
+    }
+    this.peerPositions.delete(peerId);
   }
 
   private stopMic(): void {
