@@ -138,6 +138,7 @@ These are the same bytes the Go relay's test suite pins (shared vectors for audi
 - **Opus via WebCodecs** (`AudioEncoder`/`AudioDecoder`). Where the platform lacks Opus support the channel keeps v2 framing with PCM and fires `onTransportDegraded`.
 - **No FEC/PLC claims.** WebCodecs exposes neither Opus packet-loss concealment nor in-band FEC retrieval, so the SDK *counts* lost frames from sequence gaps (`packetsLost`) but has no concealment counter and `usingInbandFec()` honestly returns `false`. Config fields `enableOpusFec`, `expectedPacketLossPercent`, `enableOpusDtx` are accepted for API parity and have no observable effect in browsers.
 - **Noise suppression** is the browser's own WebAudio processing (plus the SDK noise gate); its *applied* state is read back from the microphone track settings into `getStats()`, not assumed.
+- **The relay enforces an origin allowlist.** A browser always sends `Origin`, and the relay refuses the upgrade for a host that is not in its `ALLOWED_ORIGINS` — while native SDKs never send `Origin`, so the same key works from a native app and silently fails in a page. The refusal is invisible to JavaScript (a failed handshake exposes no response), so verify it out of band: `curl -i -H 'Origin: https://your.site' 'https://<relay>/ws?room=x&peer=y&api_key=…'`. `403 {"error":"origin not allowed","origin":…}` names the missing entry; older relay builds answer `403 Forbidden` with a body of just `Forbidden`.
 
 ### Measured vs. estimated
 
