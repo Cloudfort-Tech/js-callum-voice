@@ -52,9 +52,13 @@ client.getCurrentRoom();      // string | null
 `VoiceChatSDK` wraps `VoiceClient` (`client.inner`) — use the wrapper for the
 documented surface, the client for the full v2 set (`getStats()`, spatial,
 codec). Event names match the script-tag build served by the relay
-(`/web/voice-chat-sdk.js`, which also exposes `window.VoiceChatSDK`), so code
-written for either works against both. `test/docs-api.test.mjs` asserts this
-surface against the docs snippet.
+(`/voice-chat-sdk.js`, the `web/voice-chat-sdk.js` file in the relay repo, which
+also exposes `window.VoiceChatSDK`), so code written for either works against
+both — including `state-changed`, whose values are the `VoiceClientState` numbers
+exposed there as `VoiceChatSDK.States`. `test/docs-api.test.mjs` asserts this
+surface against the docs snippet, and the relay's
+`scripts/test-served-web.mjs` asserts the same 19-name vocabulary against the
+served copy.
 
 ## Features
 
@@ -257,8 +261,14 @@ Kept for old relays: `[1B RoomLen][RoomID][1B PeerLen][PeerID][PCM Audio]` over 
 ```bash
 npm install
 node test/protocol.test.mjs   # wire-format tests on src/, plain Node (no build step)
+node test/docs-api.test.mjs   # the documented VoiceChatSDK surface against the docs snippet
 npm run build                 # tsc → dist/ (CJS + ESM + .d.ts)
 ```
+
+The script-tag build the relay serves is a separate file (`web/voice-chat-sdk.js` in
+the Go relay repo) and is checked by `node scripts/test-served-web.mjs` there — it
+runs the served copy in Node, asserts the same canonical vectors, and asserts that
+the event vocabulary and `state-changed` values above are identical on both sides.
 
 ## License
 
