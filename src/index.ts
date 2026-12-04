@@ -2,6 +2,15 @@
 
 export { VoiceClientState } from './VoiceClientState';
 export { VoiceConfig, createVoiceConfig } from './VoiceConfig';
+// The canonical transport-mode switch, spelled identically across the
+// React Native, Unity/.NET, Unreal/Java, Swift/Flutter and web SDKs.
+export {
+  TransportMode,
+  TRANSPORT_MODES,
+  normalizeTransportMode,
+  resolveUdpEndpoint,
+  UdpEndpoint,
+} from './VoiceConfig';
 export { VoiceEventListener } from './VoiceEventListener';
 export { VoiceStats } from './VoiceStats';
 export { VoiceClient } from './VoiceClient';

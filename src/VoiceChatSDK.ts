@@ -1,7 +1,7 @@
 // Copyright Cloudfort. All Rights Reserved.
 
 import { VoiceClient } from './VoiceClient';
-import { createVoiceConfig, VoiceConfig } from './VoiceConfig';
+import { createVoiceConfig, TransportMode, VoiceConfig } from './VoiceConfig';
 import { VoiceClientState } from './VoiceClientState';
 import { VoiceEventListener } from './VoiceEventListener';
 import { VoiceStats } from './VoiceStats';
@@ -205,6 +205,18 @@ export class VoiceChatSDK {
   /** 'websocket' — a browser has no raw UDP; see the README for WebTransport. */
   getTransport(): string {
     return 'websocket';
+  }
+
+  /**
+   * The configured data-plane switch ('auto' | 'websocket' | 'udp') — the one
+   * variable shared with the native SDKs. On web it decides how the client
+   * treats a relay-issued `udp_token` and what it reports on connect; 'udp'
+   * fails loudly via the `transport-degraded` event (browsers cannot open raw
+   * UDP) while audio stays on the WebSocket plane, so `getTransport()` keeps
+   * returning 'websocket'.
+   */
+  getTransportMode(): TransportMode {
+    return this.client.transportMode;
   }
 
   getStats(): VoiceStats {

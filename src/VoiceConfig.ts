@@ -1,6 +1,110 @@
 // Copyright Cloudfort. All Rights Reserved.
 
 /**
+ * The canonical data-plane switch, shared across every Callum SDK. This is the
+ * "one variable" that decides whether audio rides UDP or the WebSocket/TCP
+ * control channel; `CallumClient.overWebSocket()` / `CallumClient.overUdp()`
+ * factories (see the native SDKs) and a UI checkbox both end up setting it.
+ *
+ * - `'auto'` (default): follow the relay. On native SDKs the client binds the
+ *   UDP data plane as soon as the relay issues a `udp_token`; on web a browser
+ *   cannot open a raw UDP socket, so the token is only adopted as the v2
+ *   handshake credential and audio keeps riding the control WebSocket in
+ *   byte-identical v2 framing.
+ * - `'websocket'`: never use the UDP data plane even when the relay issues a
+ *   `udp_token`. v2 framing stays byte-identical on the WebSocket.
+ * - `'udp'`: UDP is required. On native SDKs a failure to establish UDP is
+ *   reported loudly (error + transport-degraded), never silently degraded, and
+ *   audio is not carried over the WebSocket while no UDP channel is up. On
+ *   web no browser can open UDP at all, so this mode fails loudly and
+ *   honestly: the client emits `transport-degraded` naming the browser
+ *   limitation and keeps audio on the WebSocket plane rather than going silent.
+ */
+export type TransportMode = 'auto' | 'websocket' | 'udp';
+
+/** Every accepted spelling of {@link TransportMode}, in canonical order. */
+export const TRANSPORT_MODES: readonly TransportMode[] = ['auto', 'websocket', 'udp'];
+
+/**
+ * Normalize any caller-supplied value (checkbox string, config JSON, enum from
+ * another SDK) to a {@link TransportMode}. Anything unrecognised becomes
+ * `'auto'`; callers that must *report* the mistake compare the raw value's
+ * lowercase form against the result.
+ */
+export function normalizeTransportMode(value: unknown): TransportMode {
+  const v = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  return v === 'websocket' || v === 'udp' ? v : 'auto';
+}
+
+/** Result of resolving the relay-advertised UDP endpoint against the config overrides. */
+export interface UdpEndpoint {
+  /** The host to use: `udpHostOverride` when valid, else the advertised host. */
+  host: string;
+  /** The port to use: `udpPortOverride` when valid, else the advertised port. */
+  port: number;
+  /** True when `udpHostOverride` replaced the advertised host. */
+  hostOverridden: boolean;
+  /** True when `udpPortOverride` replaced the advertised port. */
+  portOverridden: boolean;
+  /** True when `udpHostOverride` was set but malformed (advertised host used instead). */
+  invalidHostOverride: boolean;
+  /** True when `udpPortOverride` was set but out of range (advertised port used instead). */
+  invalidPortOverride: boolean;
+}
+
+/**
+ * A plain host for `udpHostOverride`: hostname or IPv4/IPv6 literal, no scheme,
+ * no path, and no inline `:port` (that is what `udpPortOverride` is for).
+ */
+function isPlainHost(value: string): boolean {
+  return (
+    value.length > 0 &&
+    value.length <= 253 &&
+    /^[A-Za-z0-9.:-]+$/.test(value) &&
+    // A trailing ":port" does not belong in a host: udpPortOverride carries it.
+    !/:\d+$/.test(value)
+  );
+}
+
+/**
+ * Resolve the UDP endpoint an SDK would pin: an override wins over the
+ * relay-advertised value, and an invalid override is reported (never silently
+ * dropped — the caller can see `invalidHostOverride`/`invalidPortOverride`).
+ * On web the resolved endpoint is informational only (a browser binds no UDP
+ * socket), but it is validated and surfaced identically so configs written
+ * against the native SDKs diagnose the same way here.
+ */
+export function resolveUdpEndpoint(
+  advertisedHost: string,
+  advertisedPort: number,
+  config: Pick<VoiceConfig, 'udpHostOverride' | 'udpPortOverride'>,
+): UdpEndpoint {
+  const rawHost = typeof config.udpHostOverride === 'string' ? config.udpHostOverride.trim() : '';
+  const hostOverridden = rawHost !== '' && isPlainHost(rawHost);
+  const invalidHostOverride = rawHost !== '' && !hostOverridden;
+
+  const rawPort = config.udpPortOverride;
+  const portOverridden =
+    typeof rawPort === 'number' &&
+    Number.isInteger(rawPort) &&
+    rawPort >= 1 &&
+    rawPort <= 65535;
+  const invalidPortOverride =
+    rawPort !== undefined &&
+    rawPort !== 0 &&
+    (typeof rawPort !== 'number' || !Number.isInteger(rawPort) || rawPort < 1 || rawPort > 65535);
+
+  return {
+    host: hostOverridden ? rawHost : advertisedHost,
+    port: portOverridden ? (rawPort as number) : advertisedPort,
+    hostOverridden,
+    portOverridden,
+    invalidHostOverride,
+    invalidPortOverride,
+  };
+}
+
+/**
  * Configuration for connecting to the voice chat service.
  */
 export interface VoiceConfig {
@@ -51,9 +155,45 @@ export interface VoiceConfig {
    * in byte-identical framing. This flag is accepted for cross-SDK API parity
    * and is always false in practice: enabling it degrades to the WebSocket
    * carrier with onTransportDegraded. WebTransport/HTTP-3 (real browser UDP)
-   * is not implemented.
+   * is not implemented. Prefer `transportMode` for new code; when it is left
+   * at `'auto'` this flag is what the web client reports, because on web the
+   * two spellings agree by construction.
    */
   enableUdp?: boolean;
+
+  /**
+   * The one-variable switch for the audio data plane (canonical across all
+   * Callum SDKs): `'auto'` (default) | `'websocket'` | `'udp'`.
+   *
+   * Web behaviour, honestly reported: a browser has no raw UDP socket, so
+   * `'auto'` keeps the shipped WebSocket plane (a relay-issued `udp_token` is
+   * adopted only as the v2 handshake credential), `'websocket'` additionally
+   * suppresses that adoption (no UDP credential is ever taken), and `'udp'`
+   * cannot be honoured: connect emits `transport-degraded` naming the browser
+   * limitation and audio stays on the WebSocket plane instead of going silent.
+   */
+  transportMode: TransportMode;
+
+  /**
+   * Pin the UDP endpoint to this host instead of the relay-advertised one.
+   * Empty string (default) = use the advertised host.
+   *
+   * Why this exists: the hosted control plane is served through a domain and
+   * an HTTP reverse proxy (`callem.cloudfort.ir`), and a reverse proxy cannot
+   * carry UDP — the relay's UDP data plane only answers on the raw IP (e.g.
+   * `194.62.43.188:1111`). Set this (with `udpPortOverride`) to bind there.
+   *
+   * On web the value is validated and surfaced in `getStats()`/notes but is
+   * INERT: there is no browser UDP socket to pin. Malformed values fall back
+   * to the advertised host and are reported, never silently dropped.
+   */
+  udpHostOverride: string;
+
+  /**
+   * Pin the UDP endpoint to this port (1-65535). 0 (default) = use the
+   * advertised port. Inert on web for the same reason as `udpHostOverride`.
+   */
+  udpPortOverride: number;
 
   /** Transmit Opus when the room pins it; false keeps PCM inside v2 framing. Default true */
   useOpus: boolean;
@@ -130,6 +270,9 @@ export function createVoiceConfig(overrides: Partial<VoiceConfig>): VoiceConfig 
     autoGainControl: true,
     useProtocolV2: true,
     enableUdp: false,
+    transportMode: 'auto',
+    udpHostOverride: '',
+    udpPortOverride: 0,
     useOpus: true,
     opusFrameMilliseconds: 20,
     opusBitrate: 24000,

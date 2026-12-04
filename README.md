@@ -138,7 +138,7 @@ These are the same bytes the Go relay's test suite pins (shared vectors for audi
 
 ### What a browser can and cannot do (honest list)
 
-- **No UDP from a browser.** The v2 data plane rides the control WebSocket in byte-identical framing, so a browser peer and a UDP native peer interoperate through the relay — but the browser's own carrier is WebSocket. Real browser UDP would need WebTransport/HTTP-3, which this SDK does **not** implement. `enableUdp` exists only for cross-SDK config parity.
+- **No UDP from a browser.** The v2 data plane rides the control WebSocket in byte-identical framing, so a browser peer and a UDP native peer interoperate through the relay — but the browser's own carrier is WebSocket. Real browser UDP would need WebTransport/HTTP-3, which this SDK does **not** implement. `transportMode: 'udp'` therefore *fails loudly instead of pretending*: connect emits `transport-degraded` naming the browser limitation and audio stays on the WebSocket plane (never silent). `enableUdp` exists only for cross-SDK config parity and says so the same way when set.
 - **Opus via WebCodecs** (`AudioEncoder`/`AudioDecoder`). Where the platform lacks Opus support the channel keeps v2 framing with PCM and fires `onTransportDegraded`.
 - **No FEC/PLC claims.** WebCodecs exposes neither Opus packet-loss concealment nor in-band FEC retrieval, so the SDK *counts* lost frames from sequence gaps (`packetsLost`) but has no concealment counter and `usingInbandFec()` honestly returns `false`. Config fields `enableOpusFec`, `expectedPacketLossPercent`, `enableOpusDtx` are accepted for API parity and have no observable effect in browsers.
 - **Noise suppression** is the browser's own WebAudio processing (plus the SDK noise gate); its *applied* state is read back from the microphone track settings into `getStats()`, not assumed.
@@ -149,6 +149,57 @@ These are the same bytes the Go relay's test suite pins (shared vectors for audi
 Everything `getStats()` / `getLatencyMicros()` reports is **measured by this client**: RTT is a ping/pong round trip on one clock (no time sync needed), `packetsLost` is sequence-gap arithmetic, `microphoneLevel` is the gate's RMS. A zero means "not measured yet". The `sub-10 ms` figure in product copy refers to the relay path, not a browser promise — the SDK never claims it; it reports what it actually measured.
 
 Codec payload numbers (measured 2026-12-04 on the served implementation with the platform libopus build): a 20 ms speech frame at 24 kbps with in-band FEC measures 49–86 bytes (~34 kbps) versus 768 kbps for 48 kHz mono PCM; DTX collapses silence toward ~1 byte per frame; Opus packets never exceed 1275 bytes. Valid Opus frame sizes: 2/3/5/10/20/40/60 ms.
+
+## Transport mode: UDP or WebSocket/TCP — the one variable
+
+Every Callum SDK (web, React Native, Unity/.NET, Unreal/Java, Swift/Flutter)
+shares one switch: `transportMode`. Set it in the config object, bind it to a
+UI checkbox, or swap object construction — same three values, same meaning.
+
+```js
+const client = new VoiceChatSDK({ server, apiKey, peerId, transportMode: 'websocket' });
+client.getTransportMode();      // 'websocket'
+```
+
+| Mode | Native SDKs (reference) | This web SDK — what actually happens |
+|------|-------------------------|--------------------------------------|
+| `'auto'` (default) | Bind UDP as soon as the relay issues `udp_token`; otherwise keep the WebSocket plane silently | Today's shipped behaviour: the token is adopted as the v2 **handshake credential**, audio rides the control WebSocket in byte-identical v2 framing (a browser has no UDP socket to bind) |
+| `'websocket'` | Never attempt UDP even when a token is issued; v2 framing stays byte-identical | Strongest form: the `udp_token`'s credential is **refused** (`stats.udpSuppressed: true`, no token adopted). Framing and codec negotiation are otherwise identical |
+| `'udp'` | UDP required: audio is not carried over the WebSocket; a failed UDP establishment is reported loudly, never silently degraded | **Fails loudly and honestly**: `connect()` emits `transport-degraded` naming the browser limitation ("requires a raw UDP data plane, which no browser can open") and audio **stays on the WebSocket plane** rather than going silent. The SDK will not fake UDP support |
+
+`getTransport()` / `stats.transport` keep returning `'websocket'` in every
+mode — that is the truth on web. `stats.transportMode`, `stats.udpTokenSeen`
+and `stats.udpSuppressed` show what the switch did.
+
+### `udpHostOverride` / `udpPortOverride` — accepted, validated, **inert on web**
+
+On native SDKs these pin the UDP endpoint: the hosted control plane is served
+through a domain behind an HTTP reverse proxy (`callem.cloudfort.ir`), and **an
+HTTP reverse proxy cannot carry UDP** — the relay's UDP plane only answers on
+the raw IP (e.g. `194.62.43.188:1111`). An app that wants UDP therefore writes
+the raw IP here while keeping the proxy-fronted domain as `server`.
+
+This web SDK accepts the same keys so one config object moves between platforms
+unchanged. It **validates** them (`resolveUdpEndpoint`) and **reports** them —
+never silently drops them:
+
+- Valid pair → a `transport-degraded` note says they are inert on web (no UDP
+  socket exists to pin) and shows the resolved `host:port`, which also appears
+  in `stats.udpEndpoint` once a token is adopted.
+- Malformed host (scheme, path, or an inline `:port`) or a port outside
+  1–65535 → the note says exactly which key is bad; the advertised endpoint is
+  used.
+- Empty string / `0` (defaults) → advertised values, no note.
+
+### Unknown spellings and the legacy flag
+
+- `transportMode: 'tcp'` (or anything else) normalizes to `'auto'` and emits a
+  `transport-degraded` note naming the bad value — a typo cannot silently
+  select a different plane.
+- `enableUdp: false` remains the web default and needs no special handling
+  here (there was never a browser UDP bind). Setting `enableUdp: true` now
+  *does* something observable: a note reports it as the inert parity flag it
+  is, pointing at `transportMode` as the canonical switch.
 
 ## API
 
@@ -173,7 +224,10 @@ Protocol v2 options (same names as the native SDKs' `VoiceConfig`):
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `useProtocolV2` | `boolean` | `true` | Speak v2; fall back to legacy v1 framing if the relay predates v2 |
-| `enableUdp` | `boolean` | `false` | Parity-only: browsers cannot open UDP; v2 rides the WebSocket |
+| `transportMode` | `'auto' \| 'websocket' \| 'udp'` | `'auto'` | The canonical data-plane switch shared with the native SDKs — see [Transport mode](#transport-mode-udp-or-websocettcp--the-one-variable) |
+| `udpHostOverride` | `string` | `''` | Pin the UDP endpoint host (empty = advertised). Validated and reported on web, but **inert**: browsers bind no UDP |
+| `udpPortOverride` | `number` | `0` | Pin the UDP endpoint port 1–65535 (0 = advertised). Inert on web, same reason |
+| `enableUdp` | `boolean` | `false` | Legacy parity flag; `transportMode` is the canonical switch. Setting it true on web reports itself inert via `transport-degraded` |
 | `useOpus` | `boolean` | `true` | Transmit Opus when the room pins it; false keeps PCM inside v2 |
 | `opusFrameMilliseconds` | `number` | `20` | Frame size (2/3/5/10/20/40/60) |
 | `opusBitrate` | `number` | `24000` | Target bitrate in bits/s |
@@ -202,6 +256,8 @@ Protocol v2 options (same names as the native SDKs' `VoiceConfig`):
 | `peerIds` | `string[]` | Peers in the room |
 | `audio` | `AudioContext \| null` | AudioContext (after `joinRoom`) |
 | `usingProtocolV2` | `boolean` | Whether v2 framing carries this session |
+| `transportMode` | `'auto' \| 'websocket' \| 'udp'` | Effective data-plane switch (normalized) |
+| `udpEndpoint` | `string \| null` | Validated `host:port` an adopted udp_token points at (overrides applied; informational on web) |
 | `codec` | `'opus' \| 'pcm16'` | What this client actually transmits |
 | `microphoneLevel` | `number` | Mic RMS (0–1) from the noise gate |
 | `packetsLost` | `number` | Frames missing from peer sequence numbers |
@@ -216,6 +272,7 @@ Protocol v2 options (same names as the native SDKs' `VoiceConfig`):
 | `getLatencyMicros()` | `number` | Measured ping/pong RTT in µs (0 until first sample) |
 | `usingInbandFec()` | `boolean` | Honestly `false` in browsers — WebCodecs can't verify FEC |
 | `getStats()` | `VoiceStats` | Snapshot of everything measured this session |
+| `getTransportMode()` | `'auto' \| 'websocket' \| 'udp'` | The configured switch (also on `VoiceChatSDK`); `getTransport()` stays `'websocket'` on web |
 | `setPeerPosition(x, y, z, gain)` | `void` | Publish *your* position (v2 spatial frame); remote peers pan your voice around them. Alias of `publishPosition` |
 | `setListenerYaw(radians)` | `void` | Which way the local listener faces (affects peer panning) |
 | `pushCaptureFrame(samples)` | `void` | Feed a frame outside the worklet chain (gated, v2-framed) |
@@ -235,7 +292,7 @@ Legacy events are unchanged (`onConnected`, `onPeerJoined`, …). v2 adds, under
 
 ### `VoiceStats` (shape of `getStats()`)
 
-`state, room, peers, micEnabled, transport ('websocket'), codec, protocolV2, latencyMicros, microphoneLevel, gateOpen, degradedReason, audioFramesReceived, packetsLost, framesEncoded, framesDropped, bytesTransmitted, inbandFec, echoCancellationApplied, noiseSuppressionApplied, autoGainControlApplied`
+`state, room, peers, micEnabled, transport ('websocket'), transportMode ('auto' | 'websocket' | 'udp'), udpTokenSeen, udpSuppressed, udpEndpoint, codec, protocolV2, latencyMicros, microphoneLevel, gateOpen, degradedReason, audioFramesReceived, packetsLost, framesEncoded, framesDropped, bytesTransmitted, inbandFec, echoCancellationApplied, noiseSuppressionApplied, autoGainControlApplied`
 
 There is intentionally no concealment counter — see the honest list above.
 
@@ -260,9 +317,10 @@ Kept for old relays: `[1B RoomLen][RoomID][1B PeerLen][PeerID][PCM Audio]` over 
 
 ```bash
 npm install
-node test/protocol.test.mjs   # wire-format tests on src/, plain Node (no build step)
-node test/docs-api.test.mjs   # the documented VoiceChatSDK surface against the docs snippet
-npm run build                 # tsc → dist/ (CJS + ESM + .d.ts)
+node test/protocol.test.mjs     # wire-format tests on src/, plain Node (no build step)
+node test/transport-mode.test.mjs  # transportMode/override policy on web, against a stubbed WebSocket (needs npm run build)
+node test/docs-api.test.mjs     # the documented VoiceChatSDK surface against the docs snippet
+npm run build                   # tsc → dist/ (CJS + ESM + .d.ts)
 ```
 
 The script-tag build the relay serves is a separate file (`web/voice-chat-sdk.js` in

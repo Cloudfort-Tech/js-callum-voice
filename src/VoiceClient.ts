@@ -1,7 +1,13 @@
 // Copyright Cloudfort. All Rights Reserved.
 
 import { VoiceClientState } from './VoiceClientState';
-import { VoiceConfig } from './VoiceConfig';
+import {
+  resolveUdpEndpoint,
+  normalizeTransportMode,
+  TRANSPORT_MODES,
+  TransportMode,
+  VoiceConfig,
+} from './VoiceConfig';
 import { VoiceEventListener } from './VoiceEventListener';
 import { VoiceStats } from './VoiceStats';
 import {
@@ -147,6 +153,17 @@ export class VoiceClient {
   /** Set when the browser cannot build an Opus decoder for an opus-pinned room. */
   private inboundOpusBroken = false;
 
+  // ── Transport-mode policy (the canonical transportMode switch) ───
+
+  /** True once the relay issued a udp_token this session. */
+  private udpTokenSeen = false;
+  /** True when a udp_token arrived but 'websocket' mode refused its credential. */
+  private udpSuppressed = false;
+  /** 'host:port' the adopted token points at, overrides applied (inert on web). */
+  private udpEndpointValue: string | null = null;
+  /** The connect-time policy notes are reported once per client, not per reconnect. */
+  private transportPolicyAnnounced = false;
+
   private opusWriter: OpusWriter | null = null;
   private opusReaders: Map<string, OpusReader> = new Map();
   private seq = 0;
@@ -231,6 +248,92 @@ export class VoiceClient {
     return this.v2Active;
   }
 
+  /**
+   * The effective data-plane switch ('auto' | 'websocket' | 'udp'). On web
+   * this never moves `getTransport()`/`transport` off 'websocket' — a browser
+   * cannot open a raw UDP socket — but it changes what the client *does* with
+   * a relay-issued `udp_token` and what it reports at connect time; see
+   * `VoiceConfig.transportMode`.
+   */
+  get transportMode(): TransportMode {
+    return this.effectiveTransportMode();
+  }
+
+  /**
+   * The validated 'host:port' a UDP bind *would* use (advertised endpoint with
+   * `udpHostOverride`/`udpPortOverride` applied). Informational on web.
+   */
+  get udpEndpoint(): string | null {
+    return this.udpEndpointValue;
+  }
+
+  private effectiveTransportMode(): TransportMode {
+    return normalizeTransportMode(this.config.transportMode);
+  }
+
+  /**
+   * Report the transportMode policy once per client, on the existing
+   * `transport-degraded` channel: an unknown mode spelling, the 'udp'
+   * requirement no browser can honour, validated-but-inert endpoint overrides,
+   * and the inert `enableUdp` parity flag. Every note changes observable
+   * behaviour or explains why it cannot — no option is silently ignored.
+   */
+  private announceTransportPolicy(): void {
+    if (this.transportPolicyAnnounced) return;
+    this.transportPolicyAnnounced = true;
+
+    const raw = this.config.transportMode as unknown;
+    const mode = this.effectiveTransportMode();
+    const rawText = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+    // undefined = not configured at all (the clean default), never a mistake
+    // worth a note; anything else that did not survive normalization is
+    // reported, not silently rewritten.
+    if (raw !== undefined && rawText !== mode && !TRANSPORT_MODES.includes(rawText as TransportMode)) {
+      this.handleDegraded(
+        `unknown transportMode ${JSON.stringify(raw) ?? String(raw)}; using "auto"`,
+      );
+    }
+
+    if (mode === 'udp') {
+      // Loud and honest, per the cross-SDK contract: UDP is required here, a
+      // browser has no raw UDP socket, so the requirement fails instead of
+      // silently degrading. Audio deliberately stays on the WebSocket plane
+      // (byte-identical v2 framing) rather than going silent.
+      this.handleDegraded(
+        'transportMode "udp" requires a raw UDP data plane, which no browser can open; ' +
+          'audio stays on the WebSocket plane (WebTransport/HTTP-3 not implemented)',
+      );
+    }
+
+    const rawHost = typeof this.config.udpHostOverride === 'string' ? this.config.udpHostOverride.trim() : '';
+    const rawPort = this.config.udpPortOverride;
+    if (rawHost !== '' || (rawPort !== undefined && rawPort !== 0)) {
+      const probe = resolveUdpEndpoint('', 0, this.config);
+      if (probe.invalidHostOverride || probe.invalidPortOverride) {
+        const problems: string[] = [];
+        if (probe.invalidHostOverride) {
+          problems.push(`udpHostOverride ${JSON.stringify(this.config.udpHostOverride)} is not a plain host`);
+        }
+        if (probe.invalidPortOverride) {
+          problems.push(`udpPortOverride ${JSON.stringify(rawPort)} is not an integer port 1-65535`);
+        }
+        this.handleDegraded(problems.join('; ') + ' (ignored; reported, never silently dropped)');
+      } else {
+        this.handleDegraded(
+          `udpHostOverride/udpPortOverride are validated but INERT on web: a browser binds no UDP socket to pin ` +
+            `(resolved endpoint ${probe.host || '<advertised>'}:${probe.port || '<advertised>'}; audio rides the control WebSocket)`,
+        );
+      }
+    }
+
+    if (this.config.enableUdp === true) {
+      this.handleDegraded(
+        'enableUdp is a cross-SDK parity flag and inert on web: a browser cannot bind UDP; ' +
+          'v2 rides the control WebSocket (use transportMode as the canonical switch)',
+      );
+    }
+  }
+
   /** Room-negotiated codec as actually running: 'opus' | 'pcm16'. */
   get codec(): CallumCodec {
     return this.txCodec;
@@ -279,6 +382,10 @@ export class VoiceClient {
       micEnabled: this.micEnabled,
       // A browser has no raw UDP socket; v2 rides the control WebSocket.
       transport: 'websocket',
+      transportMode: this.effectiveTransportMode(),
+      udpTokenSeen: this.udpTokenSeen,
+      udpSuppressed: this.udpSuppressed,
+      udpEndpoint: this.udpEndpointValue,
       codec: this.txCodec,
       protocolV2: this.v2Active,
       latencyMicros: this.rttMicros,
@@ -311,6 +418,7 @@ export class VoiceClient {
     if (this._state >= VoiceClientState.Connected) return;
 
     this.setState(VoiceClientState.Connecting);
+    this.announceTransportPolicy();
 
     const scheme = this.resolveScheme();
     let url =
@@ -708,9 +816,28 @@ export class VoiceClient {
     switch (msg.type) {
       case 'udp_token': {
         // A browser cannot bind a UDP socket, but this message still carries
-        // the room's pinned codec and the token the v2 handshake authenticates
-        // with, so consume it for both.
-        if (typeof msg.token === 'string') this.v2Token = msg.token;
+        // the room's pinned codec and the relay's UDP session token. The
+        // transportMode switch decides what happens to that token:
+        //  - 'websocket' refuses it outright (no UDP credential is adopted;
+        //    v2 framing on the WebSocket stays byte-identical),
+        //  - 'auto'/'udp' adopt it for the v2 handshake and record the
+        //    validated endpoint (overrides applied) for diagnostics — audio
+        //    still rides the control WebSocket either way on web.
+        // The room codec is consumed in every mode; it is plane-independent.
+        if (typeof msg.token === 'string') {
+          this.udpTokenSeen = true;
+          if (this.effectiveTransportMode() === 'websocket') {
+            this.udpSuppressed = true;
+          } else {
+            this.v2Token = msg.token;
+            const endpoint = resolveUdpEndpoint(
+              typeof msg.host === 'string' ? msg.host : '',
+              typeof msg.port === 'number' ? msg.port : 0,
+              this.config,
+            );
+            this.udpEndpointValue = endpoint.host + ':' + endpoint.port;
+          }
+        }
         this.applyRoomCodec(typeof msg.room_codec === 'string' ? msg.room_codec : undefined);
         return true;
       }
@@ -1367,6 +1494,9 @@ export class VoiceClient {
     this.v2Negotiating = false;
     this.v2HandshakeSent = false;
     this.v2Token = null;
+    this.udpTokenSeen = false;
+    this.udpSuppressed = false;
+    this.udpEndpointValue = null;
     this.inboundOpusBroken = false;
     this.rttMicros = 0;
     this.seq = 0;

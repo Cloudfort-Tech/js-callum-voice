@@ -1,6 +1,7 @@
 // Copyright Cloudfort. All Rights Reserved.
 
 import { VoiceClientState } from './VoiceClientState';
+import { TransportMode } from './VoiceConfig';
 
 /**
  * Point-in-time measurements for the running session — the web shape of the
@@ -29,6 +30,27 @@ export interface VoiceStats {
 
   /** Always "websocket" in a browser: v2 rides the control socket byte-identically. */
   transport: string;
+
+  /**
+   * The configured data-plane switch: 'auto' | 'websocket' | 'udp'. On web
+   * 'udp' never moves `transport` off 'websocket' — it fails loudly via
+   * transport-degraded instead (a browser has no raw UDP socket).
+   */
+  transportMode: TransportMode;
+
+  /** True once the relay issued a udp_token this session. */
+  udpTokenSeen: boolean;
+
+  /** True when a udp_token arrived but 'websocket' mode refused its credential. */
+  udpSuppressed: boolean;
+
+  /**
+   * Validated 'host:port' (advertised endpoint with
+   * `udpHostOverride`/`udpPortOverride` applied) the adopted udp_token points
+   * at; null until a token is adopted. Inert on web — kept so the same config
+   * diagnoses identically across SDKs.
+   */
+  udpEndpoint: string | null;
 
   /** "opus" or "pcm16" as negotiated for the room. */
   codec: string;
