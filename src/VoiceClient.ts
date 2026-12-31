@@ -118,6 +118,8 @@ export class VoiceClient {
   private currentRoom: string | null = null;
   private micEnabled = false;
   private reconnectAttempts = 0;
+  /** True from an unexpected drop until a new socket opens or attempts run out. */
+  private reconnecting = false;
   private prevRoom: string | null = null;
   private prevMicEnabled = false;
 
@@ -212,7 +214,9 @@ export class VoiceClient {
 
   /** Whether connected to server */
   get isConnected(): boolean {
-    return this._state >= VoiceClientState.Connected;
+    // Not a `>=` comparison: Reconnecting sorts after Connected, but a client that
+    // is reconnecting has no connection.
+    return this._state === VoiceClientState.Connected || this._state === VoiceClientState.InRoom;
   }
 
   /** Whether joined a room */
@@ -415,7 +419,7 @@ export class VoiceClient {
 
   /** Connect to the voice server */
   async connect(): Promise<void> {
-    if (this._state >= VoiceClientState.Connected) return;
+    if (this.isConnected) return;
 
     this.setState(VoiceClientState.Connecting);
     this.announceTransportPolicy();
@@ -433,15 +437,18 @@ export class VoiceClient {
 
     return new Promise<void>((resolve, reject) => {
       try {
-        this.ws = new WebSocket(url);
-        this.ws.binaryType = 'arraybuffer';
+        const ws = new WebSocket(url);
+        this.ws = ws;
+        ws.binaryType = 'arraybuffer';
 
-        this.ws.onopen = () => {
+        ws.onopen = () => {
+          if (this.ws !== ws) return;
           this.handleWebSocketConnected();
           resolve();
         };
 
-        this.ws.onmessage = (event: MessageEvent) => {
+        ws.onmessage = (event: MessageEvent) => {
+          if (this.ws !== ws) return;
           if (typeof event.data === 'string') {
             this.handleControlText(event.data);
           } else if (event.data instanceof ArrayBuffer) {
@@ -449,16 +456,18 @@ export class VoiceClient {
           }
         };
 
-        this.ws.onclose = (event: CloseEvent) => {
+        ws.onclose = (event: CloseEvent) => {
+          // A no-op once the socket opened; otherwise connect() must not stay pending.
+          reject(new Error('WebSocket connection failed'));
+          if (this.ws !== ws) return; // closed by us, or already replaced
           this.handleClose(event.code, event.reason);
           this.handleDisconnect();
         };
 
-        this.ws.onerror = () => {
+        ws.onerror = () => {
+          if (this.ws !== ws) return;
           this.raiseError(new Error('WebSocket error'));
-          if (this._state < VoiceClientState.Connected) {
-            reject(new Error('WebSocket connection failed'));
-          }
+          reject(new Error('WebSocket connection failed'));
         };
       } catch (e) {
         this.raiseError(e instanceof Error ? e : new Error(String(e)));
@@ -471,6 +480,9 @@ export class VoiceClient {
   /** Disconnect from the server */
   disconnect(): void {
     this.config.autoReconnect = false;
+    this.reconnecting = false;
+    this.prevRoom = null;
+    this.prevMicEnabled = false;
     this.cleanup();
     this.setState(VoiceClientState.Disconnected);
     this.listener?.onDisconnected?.();
@@ -480,7 +492,7 @@ export class VoiceClient {
 
   /** Join a voice room */
   async joinRoom(roomId: string): Promise<void> {
-    if (this._state < VoiceClientState.Connected) {
+    if (!this.isConnected) {
       this.raiseError(new Error('Not connected'));
       return;
     }
@@ -488,6 +500,8 @@ export class VoiceClient {
     if (this.currentRoom !== null) {
       await this.leaveRoom();
     }
+
+    const socket = this.ws;
 
     // Create AudioContext
     try {
@@ -501,6 +515,12 @@ export class VoiceClient {
 
     // Setup playback worklet
     await this.setupPlaybackChain();
+
+    // The connection can drop while the worklet loads; carrying on would report a
+    // room we never entered.
+    if (this.ws !== socket || !this.isConnected) {
+      throw new Error('Connection lost while joining the room');
+    }
 
     // Tell server we joined
     this.sendText(
@@ -521,6 +541,7 @@ export class VoiceClient {
     );
 
     this.currentRoom = roomId;
+    this.prevRoom = null;
     this.setState(VoiceClientState.InRoom);
 
     if (this.config.useProtocolV2) {
@@ -545,6 +566,7 @@ export class VoiceClient {
 
   /** Leave the current room */
   async leaveRoom(): Promise<void> {
+    this.prevRoom = null;
     if (this.currentRoom === null) return;
 
     if (this.v2Active && this.ws?.readyState === WebSocket.OPEN) {
@@ -555,6 +577,10 @@ export class VoiceClient {
         // ignore
       }
     }
+
+    // Without this the relay keeps us in the room: we hold a seat in it and go on
+    // receiving everything that is said there.
+    this.sendText(JSON.stringify({ type: 'leave' }));
 
     this.stopMic();
     this.stopSpeakingDetection();
@@ -762,21 +788,22 @@ export class VoiceClient {
   // ── Private: WebSocket Event Handlers ────────────────────────────
 
   private handleWebSocketConnected(): void {
-    this.setState(VoiceClientState.Connected);
+    this.reconnecting = false;
     this.reconnectAttempts = 0;
+    this.setState(VoiceClientState.Connected);
     this.listener?.onConnected?.();
 
     // Re-join room if we were in one before disconnect
     if (this.prevRoom !== null) {
-      const restoreMic = this.prevMicEnabled;
+      // prevRoom stays set until joinRoom() got there, so a second drop in the
+      // middle of the re-join still knows where to return to.
       const room = this.prevRoom;
-      this.prevRoom = null;
-      this.prevMicEnabled = false;
 
       this.joinRoom(room)
-        .then(() => {
-          if (restoreMic) {
-            this.enableMic();
+        .then(async () => {
+          if (this.prevMicEnabled && this.currentRoom === room) {
+            this.prevMicEnabled = false;
+            await this.enableMic();
           }
         })
         .catch((e) => {
@@ -864,12 +891,29 @@ export class VoiceClient {
         return true;
       }
       case 'error': {
+        if (msg.request === 'join') {
+          this.handleJoinRefused(
+            typeof msg.room === 'string' ? msg.room : null,
+            typeof msg.error === 'string' ? msg.error : 'refused',
+          );
+          return true;
+        }
         this.handleDegraded(typeof msg.error === 'string' ? msg.error : 'server rejected v2');
         return true;
       }
       default:
         return false;
     }
+  }
+
+  /** The relay did not let us in (room full, room limit): undo the local join. */
+  private handleJoinRefused(room: string | null, reason: string): void {
+    if (this.currentRoom === null || (room !== null && room !== this.currentRoom)) return;
+    const wanted = this.currentRoom;
+    this.prevMicEnabled = false;
+    void this.leaveRoom().then(() => {
+      this.raiseError(new Error(`Could not join room "${wanted}": ${reason}`));
+    });
   }
 
   /**
@@ -1433,33 +1477,44 @@ export class VoiceClient {
   }
 
   private handleDisconnect(): void {
-    const wasConnected = this._state >= VoiceClientState.Connected;
-
-    // Save state for reconnect restoration
-    this.prevRoom = this.currentRoom;
-    this.prevMicEnabled = this.micEnabled;
+    const wasConnected = this.isConnected;
+    if (wasConnected) {
+      // Save state for reconnect restoration. A failed attempt has nothing newer to
+      // save and must not overwrite what the original drop recorded.
+      this.prevRoom = this.currentRoom ?? this.prevRoom;
+      this.prevMicEnabled = this.micEnabled || this.prevMicEnabled;
+    }
 
     this.cleanup();
-
-    if (!wasConnected) return;
-
     this.setState(VoiceClientState.Disconnected);
-    this.listener?.onDisconnected?.();
+    if (wasConnected) this.listener?.onDisconnected?.();
+    if (!wasConnected && !this.reconnecting) return; // the first connect() failed; it rejects
 
     if (
-      this.config.autoReconnect &&
-      this.reconnectAttempts < this.config.maxReconnectAttempts
+      !this.config.autoReconnect ||
+      this.reconnectAttempts >= this.config.maxReconnectAttempts
     ) {
-      this.reconnectAttempts++;
-      this.setState(VoiceClientState.Reconnecting);
-      this.listener?.onReconnecting?.(this.reconnectAttempts);
-
-      this.reconnectTimer = setTimeout(() => {
-        this.connect().catch(() => {
-          // error already reported via listener
-        });
-      }, this.config.reconnectDelayMs);
+      if (this.reconnecting) {
+        this.raiseError(new Error(`Reconnect failed after ${this.reconnectAttempts} attempts`));
+      }
+      this.reconnecting = false;
+      this.reconnectAttempts = 0;
+      this.prevRoom = null;
+      this.prevMicEnabled = false;
+      return;
     }
+
+    this.reconnecting = true;
+    this.reconnectAttempts++;
+    this.setState(VoiceClientState.Reconnecting);
+    this.listener?.onReconnecting?.(this.reconnectAttempts);
+
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connect().catch(() => {
+        // error already reported via listener; onclose schedules the next attempt
+      });
+    }, this.config.reconnectDelayMs);
   }
 
   // ── Private: Send Helpers ────────────────────────────────────────
