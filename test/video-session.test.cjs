@@ -265,6 +265,7 @@ test('a rotated camera frame is redrawn even when a layer matches its size', () 
     global.VideoFrame = class { close() {} };
     const upright = { displayWidth: 480, displayHeight: 640, close() {} };
     const rotated = { displayWidth: 480, displayHeight: 640, rotation: 90, close() {} };
+    pub.lastFrameAt = -Infinity; // or the frame-rate limit drops it on a fast start
     pub.onFrame(upright);
     assert.strictEqual(drawn.length, 0);
     pub.lastFrameAt = -Infinity;
