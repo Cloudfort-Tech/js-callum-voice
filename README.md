@@ -180,7 +180,7 @@ These are the same bytes the Go relay's test suite pins (shared vectors for audi
 1. The WebSocket URL carries `&proto=2&codec=…&frame_ms=…&spatial=…`; the relay pins the room codec from the first joiner.
 2. After the socket opens the client sends its v2 `hello`; the `hello_ack` (or the `udp_token` message) carries the room's **authoritative** `codec` — the ack wins over local config.
 3. Once a token is issued the client also sends the binary v2 handshake frame (`type 01`) in native-SDK framing.
-4. If this browser cannot honour the acked codec, the client emits `onTransportDegraded` and falls back to `pcm16` **inside v2 framing** — never silently. A relay that never answers v2 ends the negotiation and the client resumes legacy v1 framing (`[1B RoomLen][Room][1B PeerLen][Peer][PCM]`), so old servers keep working (`useProtocolV2: false` forces the v1 path).
+4. The client checks for Opus before it dials and offers `pcm16` when the browser lacks it; if such a client enters an Opus room, the relay moves the whole room to `pcm16` so everyone can hear each other. If this browser cannot honour the acked codec, the client emits `onTransportDegraded` and falls back to `pcm16` **inside v2 framing** — never silently. A relay that never answers v2 ends the negotiation and the client resumes legacy v1 framing (`[1B RoomLen][Room][1B PeerLen][Peer][PCM]`), so old servers keep working (`useProtocolV2: false` forces the v1 path).
 
 ### What a browser can and cannot do (honest list)
 

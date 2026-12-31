@@ -197,7 +197,8 @@ export class OpusWriter {
     } catch {
       // already closed
     }
-    this.fail(new Error('encoder closed'));
+    // Closing is a decision, not a failure: frames still inside are just not sent.
+    for (const w of this.waiters.splice(0, this.waiters.length)) w.resolve(null);
   }
 }
 
