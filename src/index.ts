@@ -68,6 +68,23 @@ export {
   opusDecodeSupported,
 } from './OpusWebCodecs';
 
+// Camera and screen share.
+export { VideoProtocol, Reassembler, TYPE_VIDEO } from './VideoProtocol';
+export type { VideoSource, VideoFragment, EncodedFrame } from './VideoProtocol';
+export { VideoSession, isVideoSupported, vp8Supported, planLayers, DEFAULT_LAYERS } from './VideoSession';
+export type {
+  VideoConfig,
+  VideoPublishOptions,
+  VideoCaptureOptions,
+  VideoSubscribeOptions,
+  VideoLayerSpec,
+  VideoLayer,
+  VideoPublication,
+  VideoError,
+  VideoStats,
+  VideoEvents,
+} from './VideoSession';
+
 export {
   CAPTURE_PROCESSOR_SOURCE,
   PLAYBACK_PROCESSOR_SOURCE,

@@ -17,8 +17,9 @@ class FakeWebSocket {
     this.readyState = 0;
     this.sent = [];
     sockets.push(this);
+    const up = online; // settled at dial time, whatever the test flips next
     setTimeout(() => {
-      if (online) {
+      if (up) {
         this.readyState = 1;
         this.onopen?.();
       } else {

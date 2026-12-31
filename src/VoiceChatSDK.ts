@@ -1,5 +1,7 @@
 // Copyright Cloudfort. All Rights Reserved.
 
+import type { VideoSource } from './VideoProtocol';
+import type { VideoCaptureOptions, VideoEvents, VideoPublication, VideoSubscribeOptions } from './VideoSession';
 import { VoiceClient } from './VoiceClient';
 import { createVoiceConfig, TransportMode, VoiceConfig } from './VoiceConfig';
 import { VoiceClientState } from './VoiceClientState';
@@ -26,7 +28,8 @@ export type VoiceChatEvent =
   | 'transport-degraded'
   | 'codec'
   | 'latency'
-  | 'audio-state';
+  | 'audio-state'
+  | keyof VideoEvents;
 
 type Handler = (...args: any[]) => void;
 
@@ -127,6 +130,7 @@ export class VoiceChatSDK {
       onTransportDegraded: (reason) => this.emit('transport-degraded', reason),
       onCodecChanged: (codec) => this.emit('codec', codec),
       onLatencyMeasured: (micros) => this.emit('latency', micros),
+      onVideoEvent: (event, ...args) => this.emit(event, ...args),
     };
   }
 
@@ -162,6 +166,56 @@ export class VoiceChatSDK {
 
   async toggleMic(): Promise<boolean> {
     return this.client.toggleMic();
+  }
+
+  // ── Video ───────────────────────────────────────────────────────
+
+  /** See {@link VoiceClient.enableCamera}. */
+  async enableCamera(options?: VideoCaptureOptions): Promise<MediaStream> {
+    return this.client.enableCamera(options);
+  }
+
+  disableCamera(): boolean {
+    return this.client.disableCamera();
+  }
+
+  /** See {@link VoiceClient.startScreenShare}. */
+  async startScreenShare(options?: VideoCaptureOptions): Promise<MediaStream> {
+    return this.client.startScreenShare(options);
+  }
+
+  stopScreenShare(): boolean {
+    return this.client.stopScreenShare();
+  }
+
+  /** See {@link VoiceClient.subscribeVideo}. */
+  subscribeVideo(peerId: string, source?: VideoSource, options?: VideoSubscribeOptions): void {
+    this.client.subscribeVideo(peerId, source, options);
+  }
+
+  unsubscribeVideo(peerId: string, source?: VideoSource): void {
+    this.client.unsubscribeVideo(peerId, source);
+  }
+
+  /** Paint a subscribed video into a canvas, or into a new canvas appended to a container. */
+  attachVideo(peerId: string, source: VideoSource, element: HTMLElement): HTMLCanvasElement {
+    return this.client.attachVideo(peerId, source, element);
+  }
+
+  detachVideo(peerId: string, source?: VideoSource): void {
+    this.client.detachVideo(peerId, source);
+  }
+
+  getLocalVideoStream(source?: VideoSource): MediaStream | null {
+    return this.client.getLocalVideoStream(source);
+  }
+
+  getVideoPublications(): VideoPublication[] {
+    return this.client.getVideoPublications();
+  }
+
+  isVideoSupported(): boolean {
+    return this.client.isVideoSupported();
   }
 
   // ── Live state (the documented accessors) ───────────────────────

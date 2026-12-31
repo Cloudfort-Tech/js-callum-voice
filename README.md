@@ -68,8 +68,47 @@ served copy.
 - **3D spatial audio**: per-peer distance attenuation + equal-power azimuth pan, mixed with slewed stereo gains in the playback AudioWorklet
 - **Measured RTT**: periodic v2 ping/pong probes feed `getLatencyMicros()` and `onLatencyMeasured`
 - **Automatic reconnection** with room/mic state restoration
+- **Video calls and screen share**: simulcast VP8 over the same connection, with per-viewer quality
 - **Peer speaking detection** via RMS analysis
 - **TypeScript** with full type definitions
+
+## Video calls and screen share
+
+```js
+client.on('videoPublished', ({ peer, source }) => {
+  if (!client.isVideoSupported()) return;
+  // A grid tile rarely needs 720p; a shared screen does.
+  client.subscribeVideo(peer, source, source === 'camera' ? { maxLayer: 1 } : {});
+  client.attachVideo(peer, source, document.getElementById('videos'));
+});
+client.on('videoUnpublished', ({ peer, source }) => client.detachVideo(peer, source));
+client.on('video-error', ({ request, source, error }) => console.error(request, source, error));
+
+await client.joinRoom('meeting-123');
+
+// From a click handler. Both resolve once the relay accepted the video.
+selfView.srcObject = await client.enableCamera();
+await client.startScreenShare();
+
+client.disableCamera();
+client.stopScreenShare();
+```
+
+- The page must be on HTTPS or localhost, and the browser needs WebCodecs video:
+  `isVideoSupported()` tells. The relay must include video (protocol v2).
+- The camera is sent as 180p, 360p and 720p, and only the layers someone watches are
+  encoded. With `layer: 'auto'` (default) the relay picks the layer each viewer's link
+  can carry; `layer: 0 | 1 | 2` pins one and `maxLayer` caps it.
+- A reconnect or a room switch keeps the camera running and publishes it again.
+  Subscriptions do not survive either, so subscribe from `videoPublished`, which fires
+  again. `leaveRoom()` and `disconnect()` stop the camera and the screen share.
+- Screen audio is not shared. H.264 is a valid wire value but is not encoded or decoded.
+- Relay defaults: 4 cameras and 1 screen share per room. A refused publish rejects.
+- `config.video` sets layers, frame rate and keyframe interval; `getStats().video` has
+  the counters.
+
+With `VoiceClient` directly, the methods are the same and the events arrive in
+`onVideoEvent(event, ...args)`.
 
 ## Quick Start
 
@@ -292,7 +331,7 @@ Legacy events are unchanged (`onConnected`, `onPeerJoined`, …). v2 adds, under
 
 ### `VoiceStats` (shape of `getStats()`)
 
-`state, room, peers, micEnabled, transport ('websocket'), transportMode ('auto' | 'websocket' | 'udp'), udpTokenSeen, udpSuppressed, udpEndpoint, codec, protocolV2, latencyMicros, microphoneLevel, gateOpen, degradedReason, audioFramesReceived, packetsLost, framesEncoded, framesDropped, bytesTransmitted, inbandFec, echoCancellationApplied, noiseSuppressionApplied, autoGainControlApplied`
+`state, room, peers, micEnabled, transport ('websocket'), transportMode ('auto' | 'websocket' | 'udp'), udpTokenSeen, udpSuppressed, udpEndpoint, codec, protocolV2, latencyMicros, microphoneLevel, gateOpen, degradedReason, audioFramesReceived, packetsLost, framesEncoded, framesDropped, bytesTransmitted, inbandFec, echoCancellationApplied, noiseSuppressionApplied, autoGainControlApplied, video`
 
 There is intentionally no concealment counter — see the honest list above.
 
@@ -320,6 +359,7 @@ npm install
 node test/protocol.test.mjs     # wire-format tests on src/, plain Node (no build step)
 node test/transport-mode.test.mjs  # transportMode/override policy on web, against a stubbed WebSocket (needs npm run build)
 node test/docs-api.test.mjs     # the documented VoiceChatSDK surface against the docs snippet
+node test/video-client.test.mjs # camera and screen share across rooms and reconnects (also video-protocol, video-session)
 npm run build                   # tsc → dist/ (CJS + ESM + .d.ts)
 ```
 
