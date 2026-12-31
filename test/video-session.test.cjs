@@ -253,6 +253,27 @@ test('resize waits for a new ack without consuming the first keyframe', () => {
     assert.strictEqual(pub.forceKey[0], true);
 });
 
+// VP8 carries no rotation, so a phone's rotated frame must be drawn upright first.
+test('a rotated camera frame is redrawn even when a layer matches its size', () => {
+    const s = session();
+    s.v.publish('camera', fakeStream(480, 640));
+    s.ctl({ type: 'video_published', peer: 'me', source: 'camera' });
+    const pub = s.v.publishers.get('camera');
+    pub.setActiveLayers([2]);
+    const drawn = [];
+    global.OffscreenCanvas = class { constructor(w, h) { this.width = w; this.height = h; } getContext() { return { drawImage: (...a) => drawn.push(a) }; } };
+    global.VideoFrame = class { close() {} };
+    const upright = { displayWidth: 480, displayHeight: 640, close() {} };
+    const rotated = { displayWidth: 480, displayHeight: 640, rotation: 90, close() {} };
+    pub.lastFrameAt = -Infinity; // or the frame-rate limit drops it on a fast start
+    pub.onFrame(upright);
+    assert.strictEqual(drawn.length, 0);
+    pub.lastFrameAt = -Infinity;
+    pub.onFrame(rotated);
+    assert.deepStrictEqual(drawn, [[rotated, 0, 0, 480, 640]]);
+    assert.strictEqual(pub.encoders[2].encoded.length, 2);
+});
+
 test('publisher reduces encoder bitrate under pressure and recovers with a keyframe', () => {
     const s = session();
     s.v.publish('camera', fakeStream(1280, 720));
