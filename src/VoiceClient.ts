@@ -54,6 +54,8 @@ import {
 // ── Constants ────────────────────────────────────────────────────────
 const SPEAKING_CHECK_INTERVAL_MS = 80;
 const SPEAKING_RMS_THRESHOLD = 0.012;
+const MAX_OPUS_PACKET = 1276; // RFC 6716: 1275 bytes of frame plus the TOC byte
+const MIN_PCM_PACKET = 200; // shortest pcm16 frame any SDK sends is well above this
 const PEER_RING_CAPACITY = 96000; // ~2s at 48 kHz
 
 // ── Peer State ───────────────────────────────────────────────────────
@@ -158,6 +160,9 @@ export class VoiceClient {
   private degradedReason: string | null = null;
   /** Set when the browser cannot build an Opus decoder for an opus-pinned room. */
   private inboundOpusBroken = false;
+  /** Whether this browser does Opus both ways; null until probed by connect(). */
+  private canOpus: boolean | null = null;
+  private opusLossReported = false;
 
   // ── Transport-mode policy (the canonical transportMode switch) ───
 
@@ -431,6 +436,12 @@ export class VoiceClient {
 
     this.setState(VoiceClientState.Connecting);
     this.announceTransportPolicy();
+
+    this.opusLossReported = false;
+    if (this.config.useProtocolV2 && this.config.useOpus && this.canOpus === null) {
+      this.canOpus = await this.probeOpus(this.config.sampleRate);
+      if (this._state !== VoiceClientState.Connecting) throw new Error('Connection cancelled');
+    }
 
     const scheme = this.resolveScheme();
     let url =
@@ -982,7 +993,33 @@ export class VoiceClient {
   // ── Private: v2 control channel ──────────────────────────────────
 
   private desiredCodec(): CallumCodec {
-    return this.config.useOpus ? CODEC_OPUS : CODEC_PCM16;
+    return this.config.useOpus && this.canOpus !== false ? CODEC_OPUS : CODEC_PCM16;
+  }
+
+  /**
+   * Find out before dialing: the relay pins the room to what the first peer offers,
+   * and everyone in it must be able to decode that.
+   */
+  private async probeOpus(sampleRate: number): Promise<boolean> {
+    const [encode, decode] = await Promise.all([
+      opusEncodeSupported(sampleRate, 1, this.config.opusBitrate),
+      opusDecodeSupported(sampleRate, 1),
+    ]);
+    return encode && decode;
+  }
+
+  /**
+   * Opus does not work here after all. Offer pcm16, so the relay moves the room to
+   * it; with an older relay the room stays on Opus and we send pcm16 regardless.
+   */
+  private loseOpus(): void {
+    if (this.canOpus !== false) {
+      this.canOpus = false;
+      if (this.currentRoom !== null) this.sendText(this.helloJson());
+    }
+    if (this.opusLossReported) return;
+    this.opusLossReported = true;
+    this.handleDegraded('opus unavailable in this browser, using pcm16');
   }
 
   private helloJson(): string {
@@ -1135,6 +1172,12 @@ export class VoiceClient {
   private async applyCodec(): Promise<void> {
     const wantOpus = this.config.useOpus && this.roomCodec === CODEC_OPUS;
     if (!wantOpus) {
+      // The room is on pcm16 because of us: say so, once.
+      if (this.config.useOpus && this.canOpus === false && !this.opusLossReported) {
+        await Promise.resolve(); // reported after the ack is handled, never inside it
+        this.loseOpus();
+        return;
+      }
       if (this.opusWriter) {
         this.opusWriter.close();
         this.opusWriter = null;
@@ -1144,24 +1187,32 @@ export class VoiceClient {
       return;
     }
     if (this.opusWriter) return;
-
-    const canEncode = await opusEncodeSupported(
-      this.serverSampleRate,
-      1,
-      this.config.opusBitrate,
-    );
-    const canDecode = await opusDecodeSupported(this.serverSampleRate, 1);
-    if (!canEncode || !canDecode) {
-      // Honest degradation: keep v2 framing, lose the compression.
-      this.handleDegraded('opus unavailable in this browser, using pcm16');
+    if (this.canOpus === false) {
+      await Promise.resolve();
+      this.loseOpus();
       return;
     }
-    this.opusWriter = new OpusWriter({
-      sampleRate: this.serverSampleRate,
-      frameMilliseconds: this.config.opusFrameMilliseconds,
-      bitrate: this.config.opusBitrate,
-      complexity: this.config.opusComplexity,
-    });
+
+    // Probed again: the audio context may run at another rate than connect() assumed.
+    const supported = await this.probeOpus(this.serverSampleRate);
+    // Acks arrive in pairs, and the relay can move the room to pcm16 meanwhile.
+    if (this.opusWriter || this.currentRoom === null || this.roomCodec !== CODEC_OPUS) return;
+    if (!supported) {
+      // Honest degradation: keep v2 framing, lose the compression.
+      this.loseOpus();
+      return;
+    }
+    try {
+      this.opusWriter = new OpusWriter({
+        sampleRate: this.serverSampleRate,
+        frameMilliseconds: this.config.opusFrameMilliseconds,
+        bitrate: this.config.opusBitrate,
+        complexity: this.config.opusComplexity,
+      });
+    } catch {
+      this.loseOpus();
+      return;
+    }
     this.txCodec = CODEC_OPUS;
     this.listener?.onCodecChanged?.(CODEC_OPUS);
   }
@@ -1365,7 +1416,10 @@ export class VoiceClient {
     // stream through a per-peer sequence-tracking reader. Gaps are counted as
     // lost — WebCodecs exposes no PLC/FEC — and a decoder that cannot be
     // built degrades the session once, loudly, to PCM-in-v2 handling.
-    if (this.roomCodec === CODEC_OPUS && !this.inboundOpusBroken) {
+    // A peer without Opus on an older relay sends pcm16 into the room anyway; its
+    // frames are longer than any Opus packet can be.
+    const opusSized = frame.byteLength <= MAX_OPUS_PACKET;
+    if (this.roomCodec === CODEC_OPUS && opusSized && !this.inboundOpusBroken) {
       let reader = this.opusReaders.get(peerId);
       if (!reader) {
         try {
@@ -1375,7 +1429,7 @@ export class VoiceClient {
           this.opusReaders.set(peerId, reader);
         } catch {
           this.inboundOpusBroken = true;
-          this.handleDegraded('opus unavailable in this browser, using pcm16');
+          this.loseOpus();
         }
       }
       if (reader) {
@@ -1384,6 +1438,8 @@ export class VoiceClient {
       }
     }
 
+    // An Opus packet sent just before the room moved to pcm16 would play as a click.
+    if (frame.byteLength < MIN_PCM_PACKET) return;
     // PCM: int16 little-endian mono, exactly what the Go relay forwards.
     this.handlePeerAudio(peerId, this.pcm16ToFloat(frame));
   }
@@ -1523,10 +1579,19 @@ export class VoiceClient {
         if (!this.v2Active || !this.currentRoom) return;
         const seq = ++this.seq;
         let packet: Uint8Array;
-        if (this.opusWriter) {
-          const encoded = await this.opusWriter.write(frame);
-          if (!encoded) return; // dropped by the realtime guard
+        const writer = this.opusWriter;
+        if (writer) {
+          let encoded: Uint8Array | null;
+          try {
+            encoded = await writer.write(frame);
+          } catch {
+            if (this.opusWriter === writer) this.loseOpus();
+            return;
+          }
+          if (!encoded || !this.currentRoom) return; // dropped by the realtime guard
           packet = encoded;
+        } else if (this.config.useOpus && this.canOpus !== false && this.roomCodec === CODEC_OPUS) {
+          return; // the encoder is still opening; the others expect Opus
         } else {
           packet = new Uint8Array(frame.length * 2);
           const view = new DataView(packet.buffer);
