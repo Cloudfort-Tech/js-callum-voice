@@ -1,7 +1,5 @@
 // Copyright Cloudfort. All Rights Reserved.
 
-import { nowNs } from './CallumProtocol';
-
 /**
  * Opus through WebCodecs — a port of `OpusWriter`/`OpusReader` from the
  * served `callum-v2.js`. WebCodecs uses the platform's own libopus build.
@@ -32,7 +30,6 @@ interface WcConfigSupport {
 interface WcEncodedChunk {
   readonly byteLength: number;
   copyTo(destination: AllowSharedBufferSource): void;
-  close(): void;
 }
 
 interface WcAudioDataLike {
@@ -123,6 +120,7 @@ export class OpusWriter {
   dropped = 0;
   encoded = 0;
   bytesProduced = 0;
+  private tsUs = 0;
   private waiters: Array<{ resolve: (b: Uint8Array | null) => void; reject: (e: unknown) => void }> = [];
   private encoder: WcCodecObject;
 
@@ -154,13 +152,9 @@ export class OpusWriter {
 
   private onChunk(chunk: WcEncodedChunk): void {
     const waiter = this.waiters.shift();
-    if (!waiter) {
-      chunk.close();
-      return;
-    }
+    if (!waiter) return;
     const bytes = new Uint8Array(chunk.byteLength);
     chunk.copyTo(bytes);
-    chunk.close();
     this.encoded++;
     this.bytesProduced += bytes.byteLength;
     waiter.resolve(bytes);
@@ -183,9 +177,12 @@ export class OpusWriter {
       sampleRate: this.sampleRate,
       numberOfFrames: frame.length,
       numberOfChannels: 1,
-      timestamp: nowNs(),
+      // WebCodecs timestamps are microseconds and must stay a small monotonic
+      // value; epoch-nanoseconds overflow the long long range.
+      timestamp: this.tsUs,
       data: frame,
     });
+    this.tsUs += Math.round((frame.length * 1e6) / this.sampleRate);
     const promise = new Promise<Uint8Array | null>((resolve, reject) =>
       this.waiters.push({ resolve, reject }),
     );
@@ -215,6 +212,7 @@ export class OpusReader {
   lost = 0;
   received = 0;
   private lastSeq: number | null = null;
+  private stamps = 0;
   private decoder: WcCodecObject;
 
   constructor(
@@ -256,10 +254,13 @@ export class OpusReader {
     this.decoder.decode(
       new ChunkCtor({
         type: 'key',
-        timestamp: nowNs(),
+        // Microsecond monotonic stamp; the decoded PCM is played on arrival so
+        // the exact value only needs to stay in the long long range.
+        timestamp: this.stamps,
         data: packet,
       }),
     );
+    this.stamps += 20000;
   }
 
   close(): void {

@@ -1,6 +1,6 @@
 // Copyright Cloudfort. All Rights Reserved.
 
-import type { VideoConfig } from './VideoSession';
+import type { VideoOptions } from './VideoWebCodecs';
 
 /**
  * The canonical data-plane switch, shared across every Callum SDK. This is the
@@ -254,8 +254,7 @@ export interface VoiceConfig {
   /** Interval of the RTT probe that feeds getLatencyMicros(), in ms (default 2000) */
   latencyProbeIntervalMs: number;
 
-  /** Camera and screen share defaults: layers, frame rate, keyframe interval. */
-  video?: VideoConfig;
+  video?: VideoOptions;
 }
 
 /**

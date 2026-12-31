@@ -3,7 +3,7 @@
 // Video through the documented VoiceChatSDK surface: rooms, reconnects and errors.
 // Encoding and painting need a browser. Run after `npm run build` with:
 //
-//   node test/video-client.test.mjs
+//   node test/video-lifecycle.test.mjs
 
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';

@@ -1,8 +1,8 @@
 // Copyright Cloudfort. All Rights Reserved.
 
-import type { VideoStats } from './VideoSession';
 import { VoiceClientState } from './VoiceClientState';
 import { TransportMode } from './VoiceConfig';
+import type { VideoStats } from './VideoWebCodecs';
 
 /**
  * Point-in-time measurements for the running session — the web shape of the
@@ -97,7 +97,5 @@ export interface VoiceStats {
   echoCancellationApplied: boolean;
   noiseSuppressionApplied: boolean;
   autoGainControlApplied: boolean;
-
-  /** Per-publication video counters; null when no v2 connection was opened. */
   video: VideoStats | null;
 }

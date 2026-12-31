@@ -104,11 +104,13 @@ client.stopScreenShare();
   again. `leaveRoom()` and `disconnect()` stop the camera and the screen share.
 - Screen audio is not shared. H.264 is a valid wire value but is not encoded or decoded.
 - Relay defaults: 4 cameras and 1 screen share per room. A refused publish rejects.
-- `config.video` sets layers, frame rate and keyframe interval; `getStats().video` has
+- `config.video` sets layers, frame rate, keyframe interval and `maxBufferedBytes`; `getStats().video` has
   the counters.
 
-With `VoiceClient` directly, the methods are the same and the events arrive in
-`onVideoEvent(event, ...args)`.
+With `VoiceClient` directly, the methods are the same and the events are listener
+callbacks: `onVideoPublished`, `onVideoUnpublished`, `onVideoLayerChanged`,
+`onLocalVideoPublished`, `onLocalVideoUnpublished`, `onCameraEnded`,
+`onScreenShareEnded` and `onVideoError`.
 
 ## Quick Start
 
@@ -359,7 +361,7 @@ npm install
 node test/protocol.test.mjs     # wire-format tests on src/, plain Node (no build step)
 node test/transport-mode.test.mjs  # transportMode/override policy on web, against a stubbed WebSocket (needs npm run build)
 node test/docs-api.test.mjs     # the documented VoiceChatSDK surface against the docs snippet
-node test/video-client.test.mjs # camera and screen share across rooms and reconnects (also video-protocol, video-session)
+node test/video-client.test.cjs # camera and screen capture (also video-protocol, video-session, video-lifecycle, opus-timestamp)
 npm run build                   # tsc → dist/ (CJS + ESM + .d.ts)
 ```
 

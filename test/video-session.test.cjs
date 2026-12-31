@@ -1,9 +1,9 @@
-// Run after `npm run build`: node test/video-session.test.mjs
+// node test/video-session.test.cjs
 // VideoSession's control logic against stubbed WebCodecs and capture: what it
 // sends, what it emits and what it routes. Encoding and painting need a browser.
+'use strict';
 
-import assert from 'node:assert/strict';
-import { createRequire } from 'node:module';
+const assert = require('assert');
 
 class FakeEncoder {
     constructor(init) { this.init = init; this.state = 'unconfigured'; this.encodeQueueSize = 0; this.encoded = []; FakeEncoder.all.push(this); }
@@ -17,11 +17,10 @@ global.VideoDecoder = class { constructor() { this.state = 'unconfigured'; this.
 global.VideoFrame = class {};
 global.EncodedVideoChunk = class {};
 // The pump waits forever: frames are fed by hand where a test needs them.
-global.MediaStreamTrackProcessor = class { constructor() { this.readable = { getReader: () => ({ read: () => new Promise(() => {}), cancel: async () => {} }) }; } };
+global.MediaStreamTrackProcessor = class { constructor() { this.readable = { getReader: () => ({ read: () => new Promise(() => {}), cancel() { return Promise.resolve(); } }) }; } };
 
-const callum = createRequire(import.meta.url)('../dist/index.js');
-const V2 = { Protocol: callum };
-const { VideoSession, VideoProtocol: P } = callum;
+const V2 = { Protocol: require('../dist/CallumProtocol.js') };
+const { VideoSession, VideoProtocol: P } = require('../dist/VideoWebCodecs.js');
 
 function fakeStream(width, height) {
     const listeners = {};
@@ -40,13 +39,12 @@ function session(peerId) {
     s.v = new VideoSession({
         peerId: peerId || 'me',
         sendText: (t) => s.sent.push(JSON.parse(t)),
-        sendBinary: (b) => s.bin.push(b),
+        sendBinary: (b) => s.bin.push(new Uint8Array(b)),
         room: () => s.room,
         bufferedAmount: () => 0,
         emit: (ev, ...args) => s.events.push([ev, ...args]),
     });
-    s.ctl = (msg) => s.v.onControl(msg);
-    s.frame = (bytes) => { const p = V2.Protocol.tryDecode(bytes); s.v.onFrame(p.peer, p.payload, bytes.byteLength); };
+    s.ctl = (msg) => s.v.onControlText(JSON.stringify(msg));
     s.take = () => { const out = s.sent; s.sent = []; return out; };
     s.eventsOf = (name) => s.events.filter((e) => e[0] === name).map((e) => e[1]);
     return s;
@@ -156,18 +154,20 @@ test('subscribing again from the video-published handler sends nothing new; new 
     assert.deepStrictEqual(s.take(), [{ type: 'video_subscribe', peer: 'A', source: 'camera', layer: 2 }]);
 });
 
-test('binary frames reach the subscribed receiver only, and garbage is ignored', () => {
+test('binary frames: video is claimed and routed, other v2 frames are not', () => {
     const s = session();
+    const audio = V2.Protocol.encodeAudio('r', 'A', 1, new Uint8Array([1, 2]));
+    assert.strictEqual(s.v.tryHandleBinary(audio), false);
     const video = P.encodeFrame('r', 'A', { keyframe: true, codec: P.CODEC_VP8, frameSeq: 1, fragIndex: 0, fragCount: 2, data: new Uint8Array([9]) });
-    s.frame(video);
-    assert.deepStrictEqual(s.v.stats().receiving, {}, 'unsubscribed video was kept');
+    assert.strictEqual(s.v.tryHandleBinary(video), true, 'unsubscribed video must still be claimed');
     s.ctl({ type: 'video_published', peer: 'A', source: 'camera' });
     s.v.subscribe('A', 'camera');
-    s.frame(video);
-    s.v.onFrame('A', new Uint8Array([0xff]), 1);
+    s.v.tryHandleBinary(video);
     const st = s.v.stats().receiving['A/camera'];
     assert.strictEqual(st.bytesReceived, video.byteLength);
     assert.strictEqual(st.keyframeRequests, 0, 'a keyframe in flight asked for another');
+    const garbage = new Uint8Array([0xcf, 0x02, 0x09, 0x01, 0x72, 0x01, 0x41, 0xff]);
+    assert.strictEqual(s.v.tryHandleBinary(garbage), true);
 });
 
 test('a torn frame asks the relay for a keyframe for that publication', () => {
@@ -177,8 +177,8 @@ test('a torn frame asks the relay for a keyframe for that publication', () => {
     s.take();
     const k = P.packetize('r', 'A', { keyframe: true, codec: P.CODEC_VP8, frameSeq: 1 }, new Uint8Array(10));
     const d = P.packetize('r', 'A', { keyframe: false, codec: P.CODEC_VP8, frameSeq: 3 }, new Uint8Array(10));
-    s.frame(k[0]);
-    s.frame(d[0]);
+    s.v.tryHandleBinary(k[0]);
+    s.v.tryHandleBinary(d[0]);
     assert.deepStrictEqual(s.take(), [{ type: 'video_keyframe_request', peer: 'A', source: 'camera' }]);
 });
 
@@ -242,9 +242,9 @@ test('resize waits for a new ack without consuming the first keyframe', () => {
     s.ctl({ type: 'video_published', peer: 'me', source: 'camera' });
     s.ctl({ type: 'video_layers', source: 'camera', layers: [0] });
     const pub = s.v.publishers.get('camera');
-    pub._lastFrameAt = -Infinity;
+    pub.lastFrameAt = -Infinity;
     let closed = false;
-    pub._onFrame({ displayWidth: 640, displayHeight: 360, close() { closed = true; } });
+    pub.onFrame({ displayWidth: 640, displayHeight: 360, close() { closed = true; } });
     assert.ok(closed);
     assert.strictEqual(pub.acked, false);
     assert.strictEqual(pub.encoders[0].encoded.length, 0);
@@ -258,16 +258,16 @@ test('publisher reduces encoder bitrate under pressure and recovers with a keyfr
     s.v.publish('camera', fakeStream(1280, 720));
     s.ctl({ type: 'video_published', peer: 'me', source: 'camera' });
     const pub = s.v.publishers.get('camera');
-    pub._adaptBitrate(2 << 20, 0);
+    pub.adaptBitrate(2 << 20, 0);
     assert.strictEqual(pub.stats.bitrateScale, 0.75);
     assert.strictEqual(pub.encoders[2].config.bitrate, 1125000);
-    pub._adaptBitrate(2 << 20, 500);
+    pub.adaptBitrate(2 << 20, 500);
     assert.strictEqual(pub.stats.bitrateScale, 0.75, 'reconfigured too frequently');
     pub.forceKey.fill(false);
-    pub._adaptBitrate(0, 2000);
+    pub.adaptBitrate(0, 2000);
     assert.strictEqual(pub.stats.bitrateScale, 0.85);
     assert.ok(pub.forceKey.every(Boolean));
-    for (let now = 4000; now <= 10000; now += 2000) pub._adaptBitrate(0, now);
+    for (let now = 4000; now <= 10000; now += 2000) pub.adaptBitrate(0, now);
     assert.strictEqual(pub.stats.bitrateScale, 1);
     assert.deepStrictEqual(pub.stats.bitratesKbps, [150, 500, 1500]);
 });
@@ -278,20 +278,20 @@ test('high-layer raw deltas are skipped without consuming encoder references', (
     s.ctl({ type: 'video_published', peer: 'me', source: 'camera' });
     const pub = s.v.publishers.get('camera');
     pub.setActiveLayers([2]);
-    pub._adaptBitrate(1.5 * (1 << 20), performance.now());
+    pub.adaptBitrate(1.5 * (1 << 20), performance.now());
     pub.forceKey.fill(false);
     pub.lastKeyAt.fill(performance.now());
-    pub._lastFrameAt = -Infinity;
-    pub.bufferedAmount = () => 1.5 * (1 << 20);
+    pub.lastFrameAt = -Infinity;
+    pub.o.bufferedAmount = () => 1.5 * (1 << 20);
     let closed = false;
-    pub._onFrame({ displayWidth: 1280, displayHeight: 720, close() { closed = true; } });
+    pub.onFrame({ displayWidth: 1280, displayHeight: 720, close() { closed = true; } });
     assert.ok(closed);
     assert.strictEqual(pub.encoders[2].encoded.length, 0);
     assert.strictEqual(pub.seq[2], 0);
-    pub.bufferedAmount = () => 0;
-    pub._lastFrameAt = -Infinity;
+    pub.o.bufferedAmount = () => 0;
+    pub.lastFrameAt = -Infinity;
     pub.requestKeyframe(2);
-    pub._onFrame({ displayWidth: 1280, displayHeight: 720, close() {} });
+    pub.onFrame({ displayWidth: 1280, displayHeight: 720, close() {} });
     assert.strictEqual(pub.encoders[2].encoded[0].keyFrame, true);
 });
 

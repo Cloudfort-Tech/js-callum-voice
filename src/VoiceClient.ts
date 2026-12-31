@@ -34,14 +34,10 @@ import {
   V2Packet,
 } from './CallumProtocol';
 import { NoiseGate } from './NoiseGate';
-import { TYPE_VIDEO, VideoSource } from './VideoProtocol';
 import {
-  isVideoSupported,
-  VideoCaptureOptions,
-  VideoPublication,
-  VideoSession,
-  VideoSubscribeOptions,
-} from './VideoSession';
+  VideoSession, isVideoSupported, VideoSource, VideoCaptureOptions,
+  VideoSubscribeOptions, VideoPublication, VideoEventMap,
+} from './VideoWebCodecs';
 import { SpatialField } from './SpatialField';
 import {
   OpusReader,
@@ -841,14 +837,21 @@ export class VoiceClient {
 
   private ensureVideo(): VideoSession | null {
     if (this.video || !this.config.useProtocolV2) return this.video;
+    const callbacks: { [K in keyof VideoEventMap]: (...args: VideoEventMap[K]) => void } = {
+      'videoPublished': (p) => this.listener?.onVideoPublished?.(p),
+      'videoUnpublished': (p) => this.listener?.onVideoUnpublished?.(p),
+      'videoLayerChanged': (p) => this.listener?.onVideoLayerChanged?.(p),
+      'local-video-published': (s) => this.listener?.onLocalVideoPublished?.(s),
+      'local-video-unpublished': (s) => this.listener?.onLocalVideoUnpublished?.(s),
+      'camera-ended': () => this.listener?.onCameraEnded?.(),
+      'screenShareEnded': () => this.listener?.onScreenShareEnded?.(),
+      'video-error': (e) => this.listener?.onVideoError?.(e),
+    };
     this.video = new VideoSession({
-      peerId: this.config.peerId,
-      sendText: (text) => this.sendText(text),
-      sendBinary: (frame) => this.sendBinary(frame),
-      room: () => this.currentRoom,
-      bufferedAmount: () => this.ws?.bufferedAmount ?? 0,
-      emit: (event, ...args) => this.listener?.onVideoEvent?.(event, ...args),
-      options: this.config.video,
+      peerId: this.config.peerId, room: () => this.currentRoom,
+      sendText: (t) => this.sendText(t), sendBinary: (b) => this.sendBinary(b),
+      bufferedAmount: () => this.ws?.bufferedAmount || 0,
+      emit: (event, ...args) => callbacks[event](...args), options: this.config.video,
     });
     return this.video;
   }
@@ -887,7 +890,7 @@ export class VoiceClient {
     const live = video.publishers.size > 0;
     video.close();
     if (reason && live) {
-      this.listener?.onVideoEvent?.('video-error', { request: 'transport', peer: '', source: '', error: reason });
+      this.listener?.onVideoError?.({ request: 'transport', peer: '', source: '', error: reason });
     }
   }
 
@@ -996,6 +999,8 @@ export class VoiceClient {
 
   /** Handles text control messages; v2 ones return true so v1 code ignores them. */
   private handleControlText(json: string): boolean {
+    // hello_ack and join_ack carry the video list too, and fall through.
+    if (this.video?.onControlText(json)) return true;
     let msg: Record<string, unknown>;
     try {
       msg = JSON.parse(json);
@@ -1003,8 +1008,6 @@ export class VoiceClient {
       return false;
     }
     if (!msg || typeof msg !== 'object') return false;
-    // hello_ack and join_ack carry the video list too, and fall through.
-    if (this.video?.onControl(msg)) return true;
 
     switch (msg.type) {
       case 'udp_token': {
@@ -1275,10 +1278,10 @@ export class VoiceClient {
   // v1: [1B RoomLen][RoomID][1B PeerLen][PeerID][PCM Audio Data]
 
   private handleBinaryMessage(data: Uint8Array): void {
+    if (this.video?.tryHandleBinary(data)) return;
     const pkt = tryDecode(data);
     if (pkt) {
-      if (pkt.type === TYPE_VIDEO) this.video?.onFrame(pkt.peer, pkt.payload, data.byteLength);
-      else this.handleV2Packet(pkt);
+      this.handleV2Packet(pkt);
       return;
     }
     // Legacy v1 frames only when v2 is not carrying the session.

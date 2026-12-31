@@ -1,11 +1,10 @@
-// Run after `npm run build`: node test/video-protocol.test.mjs
+// node test/video-protocol.test.cjs
 // Vectors are byte-for-byte the ones in internal/protocol/video_test.go.
+'use strict';
 
-import assert from 'node:assert/strict';
-import { createRequire } from 'node:module';
-const callum = createRequire(import.meta.url)('../dist/index.js');
-const V2 = { Protocol: callum };
-const { VideoProtocol: P, Reassembler, planLayers, DEFAULT_LAYERS } = callum;
+const assert = require('assert');
+const V2 = { Protocol: require('../dist/CallumProtocol.js') };
+const { VideoProtocol: P, Reassembler, planLayers, DEFAULT_LAYERS } = require('../dist/VideoWebCodecs.js');
 
 const hex = (b) => Buffer.from(b).toString('hex');
 const unhex = (s) => new Uint8Array(Buffer.from(s, 'hex'));

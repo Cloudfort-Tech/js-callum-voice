@@ -58,6 +58,15 @@ export {
   HandshakePayload,
 } from './CallumProtocol';
 
+export {
+  TYPE_VIDEO, VideoProtocol, Reassembler, VideoPublisher, VideoReceiver, VideoSession,
+  isVideoSupported, vp8Supported, planLayers, DEFAULT_LAYERS,
+} from './VideoWebCodecs';
+export type {
+  VideoSource, VideoLayerSpec, VideoLayer, VideoPublishOptions, VideoCaptureOptions,
+  VideoOptions, VideoSubscribeOptions, VideoPublication, VideoError, VideoLayerChange, VideoEventMap, VideoStats,
+} from './VideoWebCodecs';
+
 export { NoiseGate, NoiseGateOptions } from './NoiseGate';
 export { SpatialField, SpatialFieldOptions, SpatialGains } from './SpatialField';
 export {
@@ -67,23 +76,6 @@ export {
   opusEncodeSupported,
   opusDecodeSupported,
 } from './OpusWebCodecs';
-
-// Camera and screen share.
-export { VideoProtocol, Reassembler, TYPE_VIDEO } from './VideoProtocol';
-export type { VideoSource, VideoFragment, EncodedFrame } from './VideoProtocol';
-export { VideoSession, isVideoSupported, vp8Supported, planLayers, DEFAULT_LAYERS } from './VideoSession';
-export type {
-  VideoConfig,
-  VideoPublishOptions,
-  VideoCaptureOptions,
-  VideoSubscribeOptions,
-  VideoLayerSpec,
-  VideoLayer,
-  VideoPublication,
-  VideoError,
-  VideoStats,
-  VideoEvents,
-} from './VideoSession';
 
 export {
   CAPTURE_PROCESSOR_SOURCE,

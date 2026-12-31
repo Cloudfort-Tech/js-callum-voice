@@ -1,7 +1,6 @@
 // Copyright Cloudfort. All Rights Reserved.
 
-import type { VideoSource } from './VideoProtocol';
-import type { VideoCaptureOptions, VideoEvents, VideoPublication, VideoSubscribeOptions } from './VideoSession';
+import type { VideoCaptureOptions, VideoSubscribeOptions, VideoSource, VideoPublication, VideoEventMap } from './VideoWebCodecs';
 import { VoiceClient } from './VoiceClient';
 import { createVoiceConfig, TransportMode, VoiceConfig } from './VoiceConfig';
 import { VoiceClientState } from './VoiceClientState';
@@ -29,7 +28,7 @@ export type VoiceChatEvent =
   | 'codec'
   | 'latency'
   | 'audio-state'
-  | keyof VideoEvents;
+  | keyof VideoEventMap;
 
 type Handler = (...args: any[]) => void;
 
@@ -130,7 +129,14 @@ export class VoiceChatSDK {
       onTransportDegraded: (reason) => this.emit('transport-degraded', reason),
       onCodecChanged: (codec) => this.emit('codec', codec),
       onLatencyMeasured: (micros) => this.emit('latency', micros),
-      onVideoEvent: (event, ...args) => this.emit(event, ...args),
+      onVideoPublished: (p) => this.emit('videoPublished', p),
+      onVideoUnpublished: (p) => this.emit('videoUnpublished', p),
+      onVideoLayerChanged: (p) => this.emit('videoLayerChanged', p),
+      onLocalVideoPublished: (s) => this.emit('local-video-published', s),
+      onLocalVideoUnpublished: (s) => this.emit('local-video-unpublished', s),
+      onCameraEnded: () => this.emit('camera-ended'),
+      onScreenShareEnded: () => this.emit('screenShareEnded'),
+      onVideoError: (e) => this.emit('video-error', e),
     };
   }
 
