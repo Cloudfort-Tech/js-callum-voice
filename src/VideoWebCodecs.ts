@@ -225,7 +225,10 @@ export class VideoPublisher {
     const Processor = (globalThis as typeof globalThis & {
       MediaStreamTrackProcessor?: new (o: { track: MediaStreamTrack }) => { readable: ReadableStream<VideoFrame> };
     }).MediaStreamTrackProcessor;
-    if (typeof Processor === 'function') {
+    // A phone's sensor is mounted sideways, so its frames carry a rotation that a <video>
+    // always honours and a raw track frame may not. Take them from the element there.
+    const phoneCamera = this.o.source === 'camera' && /Android/i.test(navigator.userAgent || '');
+    if (typeof Processor === 'function' && !phoneCamera) {
       this.reader = new Processor({ track: this.track }).readable.getReader();
       while (!this.stopped) {
         const r = await this.reader.read().catch(() => ({ done: true as const, value: undefined }));
@@ -242,7 +245,7 @@ export class VideoPublisher {
       if (v.videoWidth > 0) {
         let frame: VideoFrame | null = null;
         try { frame = new VideoFrame(v, { timestamp: Math.round(performance.now() * 1000) }); } catch {}
-        if (frame) this.onFrame(frame);
+        if (frame) this.onFrame(frame, v);
       }
       if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(grab);
       else setTimeout(grab, 1000 / this.fps);
@@ -266,7 +269,8 @@ export class VideoPublisher {
       this.forceKey[l.layer] = true;
     }
   }
-  private onFrame(frame: VideoFrame): void {
+  /** image, when given, is what gets drawn in place of the frame: the <video> it came from. */
+  private onFrame(frame: VideoFrame, image?: HTMLVideoElement): void {
     try {
       const now = performance.now();
       if (this.stopped || !this.acked || this.active.size === 0 || now - this.lastFrameAt < 1000 / this.fps - 2) return;
@@ -274,7 +278,10 @@ export class VideoPublisher {
       this.adaptBitrate(buffered, now);
       if (buffered > this.maxBufferedBytes * 2) { this.stats.framesSkipped++; return; }
       this.lastFrameAt = now;
-      const w = frame.displayWidth, h = frame.displayHeight;
+      const w = image ? image.videoWidth : frame.displayWidth, h = image ? image.videoHeight : frame.displayHeight;
+      // The encoder ignores a frame's rotation, so only an upright frame may skip the canvas.
+      const { rotation, flip } = frame as VideoFrame & { rotation?: number; flip?: boolean };
+      const upright = !image && !rotation && !flip;
       if (w !== this.srcW || h !== this.srcH) {
         this.configure(w, h);
         this.onResize?.(this.publishMessage());
@@ -287,7 +294,7 @@ export class VideoPublisher {
         const spec = this.layers[l];
         const keyFrame = this.forceKey[l] || now - this.lastKeyAt[l] >= this.keyframeIntervalMs;
         if (buffered > this.maxBufferedBytes && l > 0 && !keyFrame) { this.stats.framesSkipped++; continue; }
-        const input = spec.width === w && spec.height === h ? frame : this.scale(l, frame, spec);
+        const input = upright && spec.width === w && spec.height === h ? frame : this.scale(l, image || frame, spec, frame.timestamp);
         if (!input) continue;
         enc.encode(input, { keyFrame });
         if (input !== frame) input.close();
@@ -295,15 +302,15 @@ export class VideoPublisher {
       }
     } finally { frame.close(); }
   }
-  private scale(layer: number, frame: VideoFrame, spec: VideoLayer): VideoFrame | null {
+  private scale(layer: number, image: VideoFrame | HTMLVideoElement, spec: VideoLayer, timestamp: number): VideoFrame | null {
     let c = this.canvases[layer];
     if (!c || c.width !== spec.width || c.height !== spec.height) {
       c = typeof OffscreenCanvas === 'function' ? new OffscreenCanvas(spec.width, spec.height)
         : Object.assign(document.createElement('canvas'), { width: spec.width, height: spec.height });
       this.canvases[layer] = c;
     }
-    (c.getContext('2d') as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D).drawImage(frame, 0, 0, spec.width, spec.height);
-    try { return new VideoFrame(c, { timestamp: frame.timestamp }); } catch { return null; }
+    (c.getContext('2d') as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D).drawImage(image, 0, 0, spec.width, spec.height);
+    try { return new VideoFrame(c, { timestamp }); } catch { return null; }
   }
   _onChunk(layer: number, chunk: EncodedVideoChunk): void {
     const room = this.o.room();
