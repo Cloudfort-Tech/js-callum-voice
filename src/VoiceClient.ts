@@ -34,6 +34,10 @@ import {
   V2Packet,
 } from './CallumProtocol';
 import { NoiseGate } from './NoiseGate';
+import {
+  VideoSession, isVideoSupported, VideoSource, VideoCaptureOptions,
+  VideoSubscribeOptions, VideoPublication, VideoEventMap,
+} from './VideoWebCodecs';
 import { SpatialField } from './SpatialField';
 import {
   OpusReader,
@@ -178,6 +182,9 @@ export class VoiceClient {
   private workletGateLevel = 0;
   private peerPositions: Map<string, { x: number; y: number; z: number }> = new Map();
   private ownGain = 1;
+
+  /** Camera and screen share; null until a v2 connection is opened. */
+  private video: VideoSession | null = null;
 
   // Measured numbers backing getStats(); a zero means "not measured yet".
   private rttMicros = 0;
@@ -405,6 +412,7 @@ export class VoiceClient {
       echoCancellationApplied: this.echoApplied,
       noiseSuppressionApplied: this.noiseApplied,
       autoGainControlApplied: this.agcApplied,
+      video: this.video ? this.video.stats() : null,
     };
   }
 
@@ -434,6 +442,9 @@ export class VoiceClient {
       // The relay pins the room codec from the URL so every peer interops.
       url += `&proto=2&codec=${this.desiredCodec()}&frame_ms=${this.config.opusFrameMilliseconds}&spatial=${this.config.enableSpatialAudio ? 1 : 0}`;
     }
+
+    // Before the socket opens, so the session sees every publication the relay announces.
+    this.ensureVideo();
 
     return new Promise<void>((resolve, reject) => {
       try {
@@ -483,6 +494,7 @@ export class VoiceClient {
     this.reconnecting = false;
     this.prevRoom = null;
     this.prevMicEnabled = false;
+    this.stopVideo(null);
     this.cleanup();
     this.setState(VoiceClientState.Disconnected);
     this.listener?.onDisconnected?.();
@@ -497,8 +509,9 @@ export class VoiceClient {
       return;
     }
 
+    // A room switch keeps the camera and screen capture running.
     if (this.currentRoom !== null) {
-      await this.leaveRoom();
+      await this.exitRoom(true);
     }
 
     const socket = this.ws;
@@ -552,6 +565,8 @@ export class VoiceClient {
       this.v2HandshakeSent = false;
       this.sendText(this.helloJson());
       this.armV2Fallback();
+      // After the join, so the relay files our publications under the new room.
+      this.video?.roomChanged();
       this.startLatencyProbe();
       // WebCodecs support is async; probe once so the first talkspurt is not
       // delayed while the writer is configured.
@@ -564,10 +579,22 @@ export class VoiceClient {
     this.listener?.onRoomJoined?.(roomId);
   }
 
-  /** Leave the current room */
+  /** Leave the current room. Stops the camera and screen share too. */
   async leaveRoom(): Promise<void> {
+    await this.exitRoom(false);
+  }
+
+  private async exitRoom(keepCapture: boolean): Promise<void> {
     this.prevRoom = null;
     if (this.currentRoom === null) return;
+
+    if (this.video) {
+      if (!keepCapture) {
+        this.video.unpublish('camera');
+        this.video.unpublish('screen');
+      }
+      this.video.forgetRemote();
+    }
 
     if (this.v2Active && this.ws?.readyState === WebSocket.OPEN) {
       // v2 goodbye, byte-identical to the native SDKs.
@@ -728,6 +755,145 @@ export class VoiceClient {
     }
   }
 
+  // ── Video ────────────────────────────────────────────────────────
+
+  /** Whether this browser can encode and decode video (WebCodecs). */
+  isVideoSupported(): boolean {
+    return isVideoSupported();
+  }
+
+  /**
+   * Capture the camera and publish it to the room as simulcast VP8. Resolves once
+   * the relay accepted it, with the local stream for a self-view. Call it from a
+   * user gesture.
+   */
+  async enableCamera(options: VideoCaptureOptions = {}): Promise<MediaStream> {
+    const video = this.requireVideo();
+    const existing = video.localStream('camera');
+    if (existing) return existing;
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: options.constraints ?? { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
+    });
+    return this.publishVideo(video, 'camera', stream, options);
+  }
+
+  /** Stop the camera; false when it was not published. */
+  disableCamera(): boolean {
+    return this.video ? this.video.unpublish('camera') : false;
+  }
+
+  /**
+   * Share a screen, window or tab, without its audio. Rejects when the room's
+   * screen-share limit is in use. Call it from a user gesture.
+   */
+  async startScreenShare(options: VideoCaptureOptions = {}): Promise<MediaStream> {
+    const video = this.requireVideo();
+    const existing = video.localStream('screen');
+    if (existing) return existing;
+    const stream = await navigator.mediaDevices.getDisplayMedia({
+      audio: false,
+      video: options.constraints ?? { frameRate: { ideal: 15 } },
+    });
+    stream.getVideoTracks()[0].contentHint = 'detail';
+    return this.publishVideo(video, 'screen', stream, options);
+  }
+
+  /** Stop the screen share; false when none was running. */
+  stopScreenShare(): boolean {
+    return this.video ? this.video.unpublish('screen') : false;
+  }
+
+  /**
+   * Receive a peer's camera or screen. May be called before the peer publishes.
+   * Subscriptions end with the room or the connection: subscribe from
+   * `onVideoPublished`, which fires again after a reconnect.
+   */
+  subscribeVideo(peerId: string, source: VideoSource = 'camera', options?: VideoSubscribeOptions): void {
+    this.requireVideo().subscribe(peerId, source, options);
+  }
+
+  unsubscribeVideo(peerId: string, source: VideoSource = 'camera'): void {
+    this.video?.unsubscribe(peerId, source);
+  }
+
+  /** Paint a subscribed video into a canvas, or into a new canvas appended to a container. */
+  attachVideo(peerId: string, source: VideoSource, element: HTMLElement): HTMLCanvasElement {
+    return this.requireVideo().attach(peerId, source, element);
+  }
+
+  detachVideo(peerId: string, source: VideoSource = 'camera'): void {
+    this.video?.detach(peerId, source);
+  }
+
+  getLocalVideoStream(source: VideoSource = 'camera'): MediaStream | null {
+    return this.video ? this.video.localStream(source) : null;
+  }
+
+  /** What the other peers in the room publish right now. */
+  getVideoPublications(): VideoPublication[] {
+    return this.video ? this.video.publications() : [];
+  }
+
+  private ensureVideo(): VideoSession | null {
+    if (this.video || !this.config.useProtocolV2) return this.video;
+    const callbacks: { [K in keyof VideoEventMap]: (...args: VideoEventMap[K]) => void } = {
+      'videoPublished': (p) => this.listener?.onVideoPublished?.(p),
+      'videoUnpublished': (p) => this.listener?.onVideoUnpublished?.(p),
+      'videoLayerChanged': (p) => this.listener?.onVideoLayerChanged?.(p),
+      'local-video-published': (s) => this.listener?.onLocalVideoPublished?.(s),
+      'local-video-unpublished': (s) => this.listener?.onLocalVideoUnpublished?.(s),
+      'camera-ended': () => this.listener?.onCameraEnded?.(),
+      'screenShareEnded': () => this.listener?.onScreenShareEnded?.(),
+      'video-error': (e) => this.listener?.onVideoError?.(e),
+    };
+    this.video = new VideoSession({
+      peerId: this.config.peerId, room: () => this.currentRoom,
+      sendText: (t) => this.sendText(t), sendBinary: (b) => this.sendBinary(b),
+      bufferedAmount: () => this.ws?.bufferedAmount || 0,
+      emit: (event, ...args) => callbacks[event](...args), options: this.config.video,
+    });
+    return this.video;
+  }
+
+  private requireVideo(): VideoSession {
+    if (!this.isInRoom) throw new Error('Must be in a room to use video');
+    const video = this.ensureVideo();
+    if (!video) throw new Error('Video needs protocol v2');
+    if (!isVideoSupported()) throw new Error('This browser has no WebCodecs VideoEncoder/VideoDecoder');
+    return video;
+  }
+
+  private async publishVideo(
+    video: VideoSession,
+    source: VideoSource,
+    stream: MediaStream,
+    options: VideoCaptureOptions,
+  ): Promise<MediaStream> {
+    try {
+      if (video !== this.video || !this.isInRoom) throw new Error('Video session ended during capture');
+      const published = await video.publish(source, stream, options);
+      // A concurrent call published first; this capture is surplus.
+      if (published !== stream) stream.getTracks().forEach((t) => t.stop());
+      return published;
+    } catch (err) {
+      stream.getTracks().forEach((t) => t.stop());
+      throw err;
+    }
+  }
+
+  /** Release capture and remote video; a reason is reported when something was live. */
+  private stopVideo(reason: string | null): void {
+    const video = this.video;
+    if (!video) return;
+    this.video = null;
+    const live = video.publishers.size > 0;
+    video.close();
+    if (reason && live) {
+      this.listener?.onVideoError?.({ request: 'transport', peer: '', source: '', error: reason });
+    }
+  }
+
   // ── Spatial ──────────────────────────────────────────────────────
 
   /**
@@ -772,6 +938,7 @@ export class VoiceClient {
   /** Dispose and release all resources */
   dispose(): void {
     this.config.autoReconnect = false;
+    this.stopVideo(null);
     this.cleanup();
 
     // Revoke blob URLs
@@ -832,6 +999,8 @@ export class VoiceClient {
 
   /** Handles text control messages; v2 ones return true so v1 code ignores them. */
   private handleControlText(json: string): boolean {
+    // hello_ack and join_ack carry the video list too, and fall through.
+    if (this.video?.onControlText(json)) return true;
     let msg: Record<string, unknown>;
     try {
       msg = JSON.parse(json);
@@ -1025,6 +1194,7 @@ export class VoiceClient {
       this.v2Active = false;
       this.v2Negotiating = false;
       this.txCodec = CODEC_PCM16;
+      this.stopVideo(this.degradedReason); // video only exists inside v2 framing
     }
     this.listener?.onTransportDegraded?.(this.degradedReason);
   }
@@ -1108,6 +1278,7 @@ export class VoiceClient {
   // v1: [1B RoomLen][RoomID][1B PeerLen][PeerID][PCM Audio Data]
 
   private handleBinaryMessage(data: Uint8Array): void {
+    if (this.video?.tryHandleBinary(data)) return;
     const pkt = tryDecode(data);
     if (pkt) {
       this.handleV2Packet(pkt);
@@ -1501,6 +1672,7 @@ export class VoiceClient {
       this.reconnectAttempts = 0;
       this.prevRoom = null;
       this.prevMicEnabled = false;
+      this.stopVideo('connection lost');
       return;
     }
 
@@ -1544,6 +1716,8 @@ export class VoiceClient {
       this.opusWriter = null;
     }
     this.closeReaders();
+    // Capture keeps running across a reconnect; joinRoom announces it again.
+    this.video?.forgetRemote();
     this.peerPositions.clear();
     this.v2Active = false;
     this.v2Negotiating = false;

@@ -1,6 +1,7 @@
 // Copyright Cloudfort. All Rights Reserved.
 
 import { VoiceClientState } from './VoiceClientState';
+import type { VideoSource, VideoPublication, VideoLayerChange, VideoError } from './VideoWebCodecs';
 
 /**
  * Callback interface for receiving voice client events.
@@ -76,4 +77,13 @@ export interface VoiceEventListener {
 
   /** A remote peer published a new position in the spatial field. */
   onPeerMoved?(peerId: string, x: number, y: number, z: number): void;
+
+  onVideoPublished?(publication: VideoPublication): void;
+  onVideoUnpublished?(info: { peer: string; source: VideoSource }): void;
+  onVideoLayerChanged?(info: VideoLayerChange): void;
+  onLocalVideoPublished?(source: VideoSource): void;
+  onLocalVideoUnpublished?(source: VideoSource): void;
+  onCameraEnded?(): void;
+  onScreenShareEnded?(): void;
+  onVideoError?(error: VideoError): void;
 }

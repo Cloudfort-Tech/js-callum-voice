@@ -1,5 +1,7 @@
 // Copyright Cloudfort. All Rights Reserved.
 
+import type { VideoOptions } from './VideoWebCodecs';
+
 /**
  * The canonical data-plane switch, shared across every Callum SDK. This is the
  * "one variable" that decides whether audio rides UDP or the WebSocket/TCP
@@ -251,6 +253,8 @@ export interface VoiceConfig {
 
   /** Interval of the RTT probe that feeds getLatencyMicros(), in ms (default 2000) */
   latencyProbeIntervalMs: number;
+
+  video?: VideoOptions;
 }
 
 /**
