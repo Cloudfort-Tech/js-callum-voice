@@ -49,6 +49,11 @@ client.isPeerSpeaking('u2');  // boolean
 client.getCurrentRoom();      // string | null
 ```
 
+`peer-joined` and `getPeers()` include people whose microphone and camera are off,
+and `peer-left` also fires when a connection drops. This needs a relay that sends
+`peer_joined` / `peer_left`; with an older one, somebody who joins after you is
+listed once they first speak.
+
 `VoiceChatSDK` wraps `VoiceClient` (`client.inner`) — use the wrapper for the
 documented surface, the client for the full v2 set (`getStats()`, spatial,
 codec). Event names match the script-tag build served by the relay

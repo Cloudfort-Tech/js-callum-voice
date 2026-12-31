@@ -1050,6 +1050,18 @@ export class VoiceClient {
         }
         return true;
       }
+      // Sent for everyone else in the room, so a peer that never speaks or shows
+      // video is listed too, and one whose connection dropped does not linger.
+      case 'peer_joined':
+      case 'peer_left': {
+        const peerId = msg.peer;
+        if (typeof peerId !== 'string' || peerId === '' || peerId === this.config.peerId) return true;
+        // One about the room we just left can still be on its way.
+        if (this.currentRoom === null || msg.room !== this.currentRoom) return true;
+        if (msg.type === 'peer_joined') this.ensurePeer(peerId);
+        else this.dropPeer(peerId);
+        return true;
+      }
       case 'pong': {
         // RTT = now − our own stamp; the relay echoes ts_ns back unchanged.
         const sentNs =
@@ -1337,8 +1349,7 @@ export class VoiceClient {
         return;
       case TYPE_BYE:
         // A peer left: drop its decoder and position, announce the exit.
-        this.forgetPeer(pkt.peer);
-        if (this.peers.delete(pkt.peer)) this.listener?.onPeerLeft?.(pkt.peer);
+        this.dropPeer(pkt.peer);
         return;
       default:
         // handshake from a peer: consumed, nothing to do client-side
@@ -1781,6 +1792,14 @@ export class VoiceClient {
   private closeReaders(): void {
     for (const reader of this.opusReaders.values()) reader.close();
     this.opusReaders.clear();
+  }
+
+  /** A peer left. Safe to call twice: a goodbye frame and `peer_left` both land here. */
+  private dropPeer(peerId: string): void {
+    this.forgetPeer(peerId);
+    if (!this.peers.delete(peerId)) return;
+    this.playbackNode?.port.postMessage({ type: 'remove', peerId });
+    this.listener?.onPeerLeft?.(peerId);
   }
 
   private forgetPeer(peerId: string): void {

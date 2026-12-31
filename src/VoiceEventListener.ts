@@ -35,7 +35,7 @@ export interface VoiceEventListener {
   /** Left a room */
   onRoomLeft?(roomId: string): void;
 
-  /** New peer joined the room */
+  /** A peer is in the room, whether or not its microphone or camera is on */
   onPeerJoined?(peerId: string): void;
 
   /** Peer left the room */
